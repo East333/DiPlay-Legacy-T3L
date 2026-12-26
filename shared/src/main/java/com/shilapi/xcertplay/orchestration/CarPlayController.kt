@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothProfile
 import com.shilapi.xcertplay.compat.BluetoothCompat
+import com.shilapi.xcertplay.compat.isAllwinnerKitKatHeadUnit
 import com.shilapi.xcertplay.compat.realSdkInt
 import com.shilapi.xcertplay.media.musicVolumeWarning
 import com.shilapi.xcertplay.bluetooth.BluetoothAddressResolver
@@ -203,6 +204,9 @@ class CarPlayController(
         context.getSystemService(Context.USB_SERVICE) as? UsbManager
     }
     private val bluetoothAdapter = BluetoothCompat.getAdapter(appContext)
+    private val singleUsbAttempt = isAllwinnerKitKatHeadUnit() && config.transport == CarPlayTransport.WIRED
+    @Volatile private var fieldStartup: T3lUsbStartup? = null
+    @Volatile private var fieldDeviceId: Int? = null
     private val iphoneHost by lazy {
         IphoneUsbHost(
             appContext,
@@ -212,6 +216,7 @@ class CarPlayController(
             } else {
                 IphoneUsbMatcher.appleVendor()
             },
+            conservativeUsb = singleUsbAttempt,
             onDiagnostic = ::connectionDiagnostic,
         )
     }
@@ -633,9 +638,31 @@ class CarPlayController(
         }
         if (config.transport == CarPlayTransport.WIRED) {
             runCatching { CarPlayBluetoothManager.get(appContext).disable() }
-            permissionCloseable = iphoneHost.registerPermissionReceiver(::onIphonePermission)
-            attachCloseable = iphoneHost.registerAttachReceiver(::onIphoneAttached)
-            detachCloseable = iphoneHost.registerDetachReceiver(::onIphoneDetached)
+            if (singleUsbAttempt) {
+                fieldStartup = T3lUsbStartup(
+                    iphoneHost, requireUsbManager(), executor, mainHandler, { onStatus(it) }, ::connectionDiagnostic,
+                ) { device, configuration ->
+                    if (!closed && phase == Phase.IPHONE) {
+                        fieldDeviceId = device.deviceId
+                        openDataPaths(device, configuration)
+                    }
+                }
+                permissionCloseable = iphoneHost.registerPermissionReceiver { fieldStartup?.permission(it) }
+                // No attach-triggered reopen. During the single mode switch the original node
+                // disappearing is expected. Only monitor detach of the final, selected device.
+                detachCloseable = iphoneHost.registerDetachReceiver { device ->
+                    if (!closed && fieldDeviceId == device.deviceId) {
+                        fieldDeviceId = null
+                        phase = Phase.IDLE
+                        beginWiredTeardown()
+                        onStatus(CarPlayStatus.Failed("USB disconnected; stopped conservative wired startup"))
+                    }
+                }
+            } else {
+                permissionCloseable = iphoneHost.registerPermissionReceiver(::onIphonePermission)
+                attachCloseable = iphoneHost.registerAttachReceiver(::onIphoneAttached)
+                detachCloseable = iphoneHost.registerDetachReceiver(::onIphoneDetached)
+            }
         }
         startMfi()
     }
@@ -806,6 +833,7 @@ class CarPlayController(
         BydNavigationOutputs.endNow()
         com.shilapi.xcertplay.glance.CarPlayGlance.setConnected(false)
         BydNavigationOutputs.clearClusterStreamControl(::applyClusterUi)
+        fieldStartup?.cancel()
         closeReceivers()
         availabilityPollGeneration.incrementAndGet()
         wirelessGeneration.incrementAndGet()
@@ -1429,8 +1457,8 @@ class CarPlayController(
                 if (savedPhone.isNullOrBlank()) {
                     throw IOException(
                         "Bluetooth is turned off on this head unit; wireless CarPlay requires Bluetooth " +
-                            "for iPhone discovery. Turn on Bluetooth in the head unit system settings " +
-                            "and retry, or use wired USB instead."
+                            "for iPhone discovery. Turn on system Bluetooth, plug in a supported USB " +
+                            "Bluetooth dongle, or use wired USB instead."
                     )
                 }
                 debugLog(
@@ -1553,7 +1581,8 @@ class CarPlayController(
 
             val adapter = bluetoothAdapter
             val hybridAdapter = CarPlayBluetoothManager.get(appContext)
-            if (adapter != null && !adapter.isEnabled) {
+            val usbDonglePresent = hybridAdapter.usbDongle?.isSupported() == true
+            if (!usbDonglePresent && adapter != null && !adapter.isEnabled) {
                 runCatching { adapter.enable() }
                 // Upstream #822: wait only while the adapter is actually turning on;
                 // break early on other states instead of sleeping the full deadline.
@@ -1576,14 +1605,12 @@ class CarPlayController(
             // Issue #157: on vendor stacks (e.g. YunOS) the framework and hybrid adapters
             // may both report disabled while the user already entered the iPhone MAC
             // manually. selectWirelessBluetoothDevice() consumes the manual address itself
-            // (getRemoteDevice needs no enabled adapter), so let it run in that case.
+            // (and USB dongle / HSAE selection does not require a system BluetoothAdapter).
             val manualPhoneAddress = config.wirelessBluetoothDeviceAddress
             val hasManualPhoneAddress = !manualPhoneAddress.isNullOrBlank() &&
                 BluetoothAdapter.checkBluetoothAddress(manualPhoneAddress)
             val device = try {
-                if (adapter != null &&
-                    (adapter.isEnabled || hybridAdapter.isEnabled() || hasManualPhoneAddress)
-                ) {
+                if (adapter?.isEnabled == true || hybridAdapter.isEnabled() || hasManualPhoneAddress) {
                     selectWirelessBluetoothDevice(adapter)
                 } else {
                     null
@@ -1591,6 +1618,10 @@ class CarPlayController(
             } catch (error: Throwable) {
                 debugLog("wireless Bluetooth device selection not available: ${error.message}; proceeding with Wi-Fi discovery")
                 null
+            }
+            val androidDevice = device?.let { selected ->
+                if (usbDonglePresent) null
+                else adapter?.let { runCatching { it.getRemoteDevice(selected.address) }.getOrNull() }
             }
             val hostBluetoothMac = accessoryBluetoothMac(adapter)
             debugLog(
@@ -1746,11 +1777,7 @@ class CarPlayController(
                             // packets that wake up iOS power-management Bluetooth background sleep state without requiring
                             // the user to manually toggle Bluetooth off and on on the phone.
                             if (device != null) {
-                                com.shilapi.xcertplay.bluetooth.CarPlayBluetoothDevice(
-                                    name = runCatching { device.name }.getOrNull() ?: "iPhone (${device.address})",
-                                    address = device.address,
-                                    isConnected = false,
-                                )
+                                device
                             } else {
                                 val paired = runCatching { hybridAdapter.getPairedDevices() }.getOrDefault(emptyList())
                                 paired.firstOrNull { it.name.contains("iPhone", ignoreCase = true) }
@@ -1832,7 +1859,7 @@ class CarPlayController(
                     "wireless RFCOMM connecting address=${device.address} " +
                         "uuid=$IAP2_IPHONE_UUID",
                 )
-                logBluetoothConnectionSnapshot(device, "before-connect")
+                androidDevice?.let { logBluetoothConnectionSnapshot(it, "before-connect") }
                 val bluetoothStarted = System.nanoTime()
 
                 var stream: BlockingDuplexByteStream? = null
@@ -1853,7 +1880,7 @@ class CarPlayController(
                         stage = "Bluetooth RFCOMM connection"
                         wirelessChain(3, "RFCOMM connecting to iPhone (attempt $attempt/$maxAttempts)")
                         debugLog("wireless RFCOMM connecting (attempt $attempt/$maxAttempts) address=${device.address} uuid=$IAP2_IPHONE_UUID")
-                        logBluetoothConnectionSnapshot(device, "before-connect-$attempt")
+                        androidDevice?.let { logBluetoothConnectionSnapshot(it, "before-connect-$attempt") }
                         val currentStream = hybridAdapter.openRfcommStream(device.address, IAP2_IPHONE_UUID)
                         bluetoothStream = currentStream
                         stream = currentStream
@@ -2470,11 +2497,11 @@ class CarPlayController(
         phase = Phase.IPHONE
         reenumerationAttempts = 0
         onStatus(CarPlayStatus.DiscoveringIphone)
-        checkIphoneAvailability()
+        if (singleUsbAttempt) fieldStartup?.start() else checkIphoneAvailability()
     }
 
     private fun checkIphoneAvailability() {
-        if (closed || phase != Phase.IPHONE) return
+        if (closed || singleUsbAttempt || phase != Phase.IPHONE) return
         if (wiredTeardownPending.get()) return // teardown completion resumes discovery
         val device = iphoneHost.discover().firstOrNull()
         if (device == null) {
@@ -3048,7 +3075,9 @@ class CarPlayController(
         vpnService?.markWiredAborted()
 
         val watchdog = Runnable {
-            if (wiredTeardownPending.compareAndSet(true, false)) {
+            if (singleUsbAttempt) {
+                if (wiredTeardownPending.get()) connectionDiagnostic("T3L USB teardown pending; no reopen")
+            } else if (wiredTeardownPending.compareAndSet(true, false)) {
                 debugLog("wired teardown barrier timed out after 2500ms; forcing reset")
                 if (!closed) {
                     phase = Phase.IPHONE
@@ -3068,7 +3097,7 @@ class CarPlayController(
                     mainHandler.removeCallbacks(watchdog)
                     mainHandler.post {
                         wiredTeardownPending.set(false)
-                        if (!closed) {
+                        if (!closed && !singleUsbAttempt) {
                             phase = Phase.IPHONE
                             checkIphoneAvailability()
                         }
@@ -3232,6 +3261,7 @@ class CarPlayController(
             useAsyncRead = realSdkInt() >= ASYNC_USB_READ_MIN_SDK,
             onDiagnostic = ::connectionDiagnostic,
         )
+        bridge.fieldStartup = singleUsbAttempt
         wiredChain(5, "NCM bridge opened (bulk endpoints claimed)")
         return bridge
     }
@@ -3376,6 +3406,7 @@ class CarPlayController(
             // and `?.let` was silently dropping the TCP snapshot that distinguishes
             // SYN-ACK loss from a broken loopback relay.
             val watchdogSnapshotService = vpnService
+            val fieldUsb = singleUsbAttempt && config.userspaceNetworkEnabled
             if (closed) {
                 vpnService?.detach()
                 return
@@ -3412,7 +3443,8 @@ class CarPlayController(
                     // the chain, re-send the NA, or clear wiredTcpArrived.
                     if (message == "iap2 tx=0x4301 carplay-start-session") {
                         wiredChain(14, "iAP2 StartSession (0x4301) sent; waiting for iPhone mDNS/TCP")
-                        vpnService?.sendUnsolicitedNeighborAdvertisement(force = true)
+                        if (fieldUsb) watchdogSnapshotService?.startWiredDiscovery()
+                        else vpnService?.sendUnsolicitedNeighborAdvertisement(force = true)
                         // Issue #95: arm the first-TCP watchdog 鈥?a new StartSession means any
                         // previous session no longer counts.
                         // Issue #208: do NOT reset if a session is already active (e.g. iPhone
@@ -3422,6 +3454,12 @@ class CarPlayController(
                     }
                 },
                 airPlayTcpArrived = { wiredTcpArrived.get() },
+                usbOutReady = if (fieldUsb) ({ ncm.hasWrittenFrame }) else null,
+                probeUsbOut = { watchdogSnapshotService?.sendUnsolicitedNeighborAdvertisement(force = true) },
+                controlConnected = { watchdogSnapshotService?.wiredControlAccepted() == true },
+                startupWindowMillis = if (fieldUsb) {
+                    { if (watchdogSnapshotService?.wiredControlAccepted() == true) 70_000L else 45_000L }
+                } else null,
                 // Issue #134: the peer-silence reset must not tear down a session whose media is still
                 // arriving; the NTDA3's iPhone stops sending iAP2 frames for minutes at a time.
                 airPlayDataRecent = { AirPlayMediaActivity.recent() },
@@ -3452,7 +3490,9 @@ class CarPlayController(
                         } else {
                             debugLog("wired NO_AIRPLAY_TCP: transport snapshot unavailable (vpn service reference lost)")
                         }
-                        CarPlayStatus.Failed("No AirPlay TCP after CarPlay StartSession; resetting link")
+                        if (fieldUsb && service?.wiredControlAccepted() == true) {
+                            CarPlayStatus.Failed("AirPlay TCP accepted but session setup timed out; resetting link")
+                        } else CarPlayStatus.Failed("No AirPlay TCP after CarPlay StartSession; resetting link")
                     }
                 },
             )
@@ -3706,10 +3746,19 @@ class CarPlayController(
         (wifiScanPause ?: WifiScanPause(appContext, ::debugLog).also { wifiScanPause = it }).pause()
     }
 
-    private fun selectWirelessBluetoothDevice(adapter: BluetoothAdapter): BluetoothDevice {
+    private fun selectWirelessBluetoothDevice(
+        adapter: BluetoothAdapter?,
+    ): com.shilapi.xcertplay.bluetooth.CarPlayBluetoothDevice {
         val hybridBt = CarPlayBluetoothManager.get(appContext)
         val usbDongle = hybridBt.usbDongle
         val dongleActive = usbDongle != null && usbDongle.isEnabled()
+
+        fun BluetoothDevice.toCarPlayDevice(connected: Boolean = false) =
+            com.shilapi.xcertplay.bluetooth.CarPlayBluetoothDevice(
+                name = runCatching { name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "iPhone ($address)",
+                address = address,
+                isConnected = connected,
+            )
 
         if (dongleActive) {
             val connected = usbDongle.getConnectedDevice()
@@ -3718,21 +3767,21 @@ class CarPlayController(
                     IphoneCarPlayConfiguration.TAG,
                     "Using connected device from USB dongle: ${connected.name} (${connected.address})",
                 )
-                return adapter.getRemoteDevice(connected.address)
+                return connected
             }
             val paired = usbDongle.getPairedDevices()
             config.wirelessBluetoothDeviceAddress?.let { selected ->
                 paired.firstOrNull { it.address.equals(selected, ignoreCase = true) }?.let {
-                    return adapter.getRemoteDevice(it.address)
+                    return it
                 }
             }
             if (paired.isNotEmpty()) {
                 val pairedIPhones = paired.filter { it.name.contains("iPhone", ignoreCase = true) }
                 if (pairedIPhones.size == 1 && BluetoothAdapter.checkBluetoothAddress(pairedIPhones.single().address)) {
-                    return adapter.getRemoteDevice(pairedIPhones.single().address)
+                    return pairedIPhones.single()
                 }
                 if (paired.size == 1 && BluetoothAdapter.checkBluetoothAddress(paired.first().address)) {
-                    return adapter.getRemoteDevice(paired.first().address)
+                    return paired.first()
                 }
             }
             // USB dongle is active and waiting for initial pairing/inbound connection from iPhone.
@@ -3741,11 +3790,17 @@ class CarPlayController(
             throw IOException("USB Bluetooth dongle active; waiting for initial iPhone pairing to ${usbDongle.getStatus().localBdAddr ?: "dongle"}")
         }
 
-        val bonded = adapter.bondedDevices.orEmpty()
+        val bonded = adapter?.bondedDevices.orEmpty()
         config.wirelessBluetoothDeviceAddress?.let { selected ->
-            bonded.firstOrNull { it.address.equals(selected, ignoreCase = true) }?.let { return it }
+            bonded.firstOrNull { it.address.equals(selected, ignoreCase = true) }?.let { return it.toCarPlayDevice() }
             if (BluetoothAdapter.checkBluetoothAddress(selected)) {
-                runCatching { adapter.getRemoteDevice(selected) }.getOrNull()?.let { return it }
+                val resolved = adapter?.let { runCatching { it.getRemoteDevice(selected) }.getOrNull() }
+                return resolved?.toCarPlayDevice()
+                    ?: com.shilapi.xcertplay.bluetooth.CarPlayBluetoothDevice(
+                        name = "iPhone ($selected)",
+                        address = selected,
+                        isConnected = false,
+                    )
             }
             debugLog("saved wireless iPhone is no longer paired; falling back to current bonded devices")
         }
@@ -3760,20 +3815,22 @@ class CarPlayController(
         )
         val connectedIPhones = if (directlyConnectedIPhones.isNotEmpty()) {
             directlyConnectedIPhones
-        } else {
+        } else if (adapter != null) {
             val connectedAddresses = connectedBluetoothDevices(adapter).mapTo(mutableSetOf()) {
                 it.address
             }
             iPhones.filter { it.address in connectedAddresses }
+        } else {
+            emptyList()
         }
-        if (connectedIPhones.size == 1) return connectedIPhones.single()
+        if (connectedIPhones.size == 1) return connectedIPhones.single().toCarPlayDevice(connected = true)
         if (connectedIPhones.size > 1) {
             throw IOException(
                 "Multiple connected iPhones found: " +
                     connectedIPhones.joinToString { "${it.name ?: "iPhone"} (${it.address})" },
             )
         }
-        if (iPhones.size == 1) return iPhones.single()
+        if (iPhones.size == 1) return iPhones.single().toCarPlayDevice()
         if (iPhones.size > 1) {
             throw IOException(
                 "Multiple bonded iPhones found and none is currently connected; " +
@@ -3787,7 +3844,7 @@ class CarPlayController(
                 "Using connected device from ${hybridBt.getAdapterName()}: " +
                     "${connectedDevice.name} (${connectedDevice.address})",
             )
-            return adapter.getRemoteDevice(connectedDevice.address)
+            return connectedDevice
         }
         val pairedDevices = hybridBt.getPairedDevices()
         val pairedIPhones = pairedDevices.filter { it.name.contains("iPhone", ignoreCase = true) }
@@ -3797,7 +3854,7 @@ class CarPlayController(
                 "Using single paired iPhone from ${hybridBt.getAdapterName()}: " +
                     "${pairedIPhones.single().name} (${pairedIPhones.single().address})",
             )
-            return adapter.getRemoteDevice(pairedIPhones.single().address)
+            return pairedIPhones.single()
         }
         if (pairedDevices.size == 1 && BluetoothAdapter.checkBluetoothAddress(pairedDevices.single().address)) {
             Log.i(
@@ -3805,9 +3862,9 @@ class CarPlayController(
                 "Using single paired device from ${hybridBt.getAdapterName()}: " +
                     "${pairedDevices.single().name} (${pairedDevices.single().address})",
             )
-            return adapter.getRemoteDevice(pairedDevices.single().address)
+            return pairedDevices.single()
         }
-        if (bonded.size == 1) return bonded.single()
+        if (bonded.size == 1) return bonded.single().toCarPlayDevice()
         throw IOException(
             "No unambiguous bonded iPhone found; pair one iPhone and retry",
         )

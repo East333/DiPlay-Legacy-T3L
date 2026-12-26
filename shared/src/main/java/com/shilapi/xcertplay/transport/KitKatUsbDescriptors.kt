@@ -16,9 +16,13 @@ internal object KitKatUsbDescriptors {
 
     fun alternate(iface: UsbInterface): Int? = alternates[iface]
 
-    fun read(connection: UsbDeviceConnection): List<CarPlayUsbConfiguration> {
+    fun read(connection: UsbDeviceConnection, conservativeUsb: Boolean = false): List<CarPlayUsbConfiguration> {
         val raw = connection.rawDescriptors ?: return emptyList()
         var configurations = parse(raw)
+        if (conservativeUsb && configurations.isNotEmpty()) {
+            val cached = toPlatform(configurations)
+            if (IphoneCarPlayConfiguration.choose(cached) != null) return cached
+        }
         // Read all configurations through the authorized endpoint 0 if the vendor framework
         // returns only the device descriptor. Never guess configuration 1 or 6.
         if (raw.size >= 18 && raw[1].toInt() == 1 && configurations.size < (raw[17].toInt() and 255)) {
@@ -33,8 +37,11 @@ internal object KitKatUsbDescriptors {
                 }
             }
         }
-        return configurations.map { config -> CarPlayUsbConfiguration(config.id, config.interfaces.map(::platformInterface)) }
+        return toPlatform(configurations)
     }
+
+    private fun toPlatform(configurations: List<Configuration>) =
+        configurations.map { config -> CarPlayUsbConfiguration(config.id, config.interfaces.map(::platformInterface)) }
 
     fun parse(bytes: ByteArray): List<Configuration> {
         val result = mutableListOf<Configuration>()

@@ -1,18 +1,25 @@
-# DiPlay Legacy Android (中文版)
+# DiPlay Legacy T3L (中文版)
 
 [简体中文](README.zh-CN.md) · [English](README.md)
 
-> 本项目基于开源项目 [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay) 进行深度兼容与重构。
+> 本仓库 fork 自 [DiPlay-Legacy-Android](https://github.com/povs2012/DiPlay-Legacy-Android)，原始上游为 [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay)（底层接收端基于 [shilapi/xcertplay](https://github.com/shilapi/xcertplay)，界面与站点衍生自 [shihabal3amri/DiAuto](https://github.com/shihabal3amri/DiAuto)）。
 >
-> **关于与上游原版的定位差异**：
-> - 上游原项目在最新版本已向下适配至 **Android 7.0+ (API 24)**，主要面向 64 位及较新版本的车机系统。
-> - 本项目致力于补充 **Android 4.4 KitKat (API 19) 至 Android 6.0** 这一区间的极老车机市场，以及全志 T3、联发科 MTK、AC8227L、Intel x86 等 **32 位老旧芯片与定制 ROM**，并对日产航盛等专有蓝牙车机提供深度定制兼容。
+> **本分支（`DiPlay-Legacy-T3L`）相对上游的核心优化**：
+> - **全志 T3 / T3L（Android 4.4 / 真实 API ≤ 19）自动保守有线 USB 启动**：自动识别全志 KitKat 车机（兼容虚标 `SDK_INT` 的 ROM），启用串行无并发 USB 探测、授权与单次模式切换，避免在并发读写时执行端口复位或接口热重领导致整机卡死，并结合 `UsbStartWindow` 与有线 mDNS 主动发现窗口（`WiredDiscoveryWindow`）提升建链稳定性。
+> - **原生 lwIP NCM 有线转发加固**：将 `lwIP -> loopback` 接收缓冲提升至 64 KiB（`>= TCP_WND`）以消除乱序 pbuf 链引发的 `refused_data` 死锁，补充非阻塞立即排空、`TCP_NODELAY`、写事件监听（`wfds`）以及本地回环转发所有权校验（`nativeOwnsTcpRelay`）。
+> - **Android 4.x 硬件视频解码修复**：优化 Android 4.2–4.4 硬件 OMX 解码器（如全志 CedarX）回退排序、首帧输出等待、裸 IDR 帧前补注 SPS/PPS、停滞自动重建及 DPB 残留帧误判问题。
+> - **API 17–19 兼容性与 USB 蓝牙适配器增强**：补齐 `realSdkInt()` 守卫，替换 API 19+/21+/24+ 缺失接口（`Closeable`、`ArrayDeque`、`interfaceIndexOrZero`、`touchActionName`、`FileLock.release()`、`Collections.newSetFromMap`），增加已认证 AirPlay 控制通道保活，并支持插入 USB 蓝牙适配器时直接跳过失效的系统蓝牙栈。
 >
-> 上游原项目地址：https://github.com/shihabal3amri/DiPlay
+> **上游与参考项目**：
+> - 直接 fork 来源：[DiPlay-Legacy-Android](https://github.com/povs2012/DiPlay-Legacy-Android)
+> - Android 4.2（API 17）兼容参考：[JoeFee2024/DiPlay-Legacy-Android4.2](https://github.com/JoeFee2024/DiPlay-Legacy-Android4.2)
+> - 上游主项目：[shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay)
+> - 底层 CarPlay 接收端：[shilapi/xcertplay](https://github.com/shilapi/xcertplay)（GPL-3.0；协议研究致谢 [LIVI](https://github.com/f-io/LIVI) 与 [Showcase](https://github.com/amineross/showcase)）
+> - UI 与站点设计来源：[shihabal3amri/DiAuto](https://github.com/shihabal3amri/DiAuto)（AGPL-3.0）
 
-为兼容的比亚迪及老旧 Android 车机提供有线（USB）及无线 CarPlay 互联支持，内置熟悉的 DiAuto 风格界面。独立应用包名：`com.shihab.diplay`。
+为兼容的比亚迪及老旧 Android 车机（重点加强全志 T3 / T3L 与 Android 4.4 适配）提供有线（USB）及无线 CarPlay 互联支持，内置熟悉的 DiAuto 风格界面。独立应用包名：`com.shihab.diplay`。
 
-**验证边界：最低安装版本不等于真机连接保证。** 当前 T3 / Android 4.4 适配基于 API 19 软件检查和模拟器专项测试；尚未完成该 T3 车机与 iPhone 15 Pro / iOS 26.6 的 USB、蓝牙、热点、画面、声音和触控全链路验证。内置实验性附件身份的本地签名成功，也不等于 iPhone 必然认可它。专项结果见 [T3 验证记录](docs/T3-ANDROID44-VALIDATION.md)。
+**验证边界：最低安装版本不等于真机连接保证。** 老车机固件差异极大，具体兼容性取决于车机内核 USB 驱动、解码器及 iOS 版本。内置实验性附件身份的本地签名成功，也不等于 iPhone 必然认可它。相关基础测试记录见 [T3 验证记录](docs/T3-ANDROID44-VALIDATION.md)。
 
 ---
 
@@ -100,7 +107,7 @@
 
 ## 问题反馈与交流讨论
 
-- **Issues 讨论**：如果遇到任何问题，欢迎在 [Issues](https://github.com/programmerguohuajing/DiPlay-Legacy-Android/issues) 中发帖讨论，作者有时间就会回复解答。
+- **Issues 讨论**：如果遇到任何问题，欢迎在 [Issues](https://github.com/East333/DiPlay-Legacy-T3L/issues) 中发帖讨论。
 - **提供日志**：遇到具体问题时，**最好贴出详细的运行日志或诊断报告**，以便快速排查定位问题：
   1. 打开 DiPlay【设置】→【诊断】→【保存诊断报告】（v0.2.27 起已支持自动同步写入插上的 U 盘及 SD 卡根目录 `/mnt/sdcard/DiPlay/`）。
   2. 将导出的 `.txt` 诊断报告或相关截图/崩溃信息附在 Issue 描述中。
@@ -112,6 +119,8 @@
 
 ## 开源协议与鸣谢
 
-- 基于 [xcertplay](https://github.com/shilapi/xcertplay) (GPL-3.0) 与 [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay) 开发。
-- UI 交互衍生自 [DiAuto](https://github.com/shihabal3amri/DiAuto) (AGPL-3.0)。
+- 直接 fork 自 [DiPlay-Legacy-Android](https://github.com/povs2012/DiPlay-Legacy-Android)，上游为 [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay) 与 [xcertplay](https://github.com/shilapi/xcertplay)（GPL-3.0；协议研究致谢 [LIVI](https://github.com/f-io/LIVI) 与 [Showcase](https://github.com/amineross/showcase)）。
+- Android 4.2（API 17）兼容适配参考了 [JoeFee2024/DiPlay-Legacy-Android4.2](https://github.com/JoeFee2024/DiPlay-Legacy-Android4.2)。
+- UI 交互与下载站设计衍生自 [DiAuto](https://github.com/shihabal3amri/DiAuto)（AGPL-3.0）。
+- 原生依赖与第三方资源声明（SpeexDSP、libopus、lwIP、Realtek USB 蓝牙固件、BYDMate 等）详见 [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md)。
 - CarPlay 为 Apple Inc. 的注册商标，本项目仅供技术学习与车载兼容性研究。

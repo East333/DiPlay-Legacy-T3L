@@ -11,6 +11,7 @@ internal class VideoStats(
     private var lastArrivalNs = 0L
     private var received = 0
     private var rendered = 0
+    private var freshRendered = 0
     private var recoveries = 0
     private var bytes = 0L
     private var maxArrivalGapNs = 0L
@@ -31,6 +32,7 @@ internal class VideoStats(
         lastArrivalNs = 0L
         received = 0
         rendered = 0
+        freshRendered = 0
         recoveries = 0
         bytes = 0L
         touchSamples = 0
@@ -58,8 +60,9 @@ internal class VideoStats(
         bytes += size
     }
 
-    @Synchronized fun onRendered() {
+    @Synchronized fun onRendered(heldOverGap: Boolean = false) {
         rendered++
+        if (!heldOverGap) freshRendered++
         lastRenderedNs = nanoTime()
     }
 
@@ -85,13 +88,21 @@ internal class VideoStats(
         // If within the last 2+ seconds we received at least 30 frames but rendered 0, or within 3+ seconds
         // we received at least 5 frames but rendered 0 (static/low-fps stream after reverse camera),
         // the pipeline is stalled.
-        val degenerate = (elapsedNs >= 2_000_000_000L && received >= 30 && rendered == 0) ||
-            (elapsedNs >= 3_000_000_000L && received >= 5 && rendered == 0)
+        // A single pre-gap frame held in the decoder DPB and flushed out upon wake-up must not
+        // mask a decoder that produces zero fresh output for the new burst; once HELD_OVER_GRACE_NS
+        // has elapsed since that held-over frame with still zero fresh frames, treat it as stalled.
+        val noFreshOutput = rendered == 0 ||
+            (freshRendered == 0 && lastRenderedNs != 0L && now - lastRenderedNs >= HELD_OVER_GRACE_NS)
+        val degenerate = noFreshOutput && (
+            (elapsedNs >= 2_000_000_000L && received >= 30) ||
+                (elapsedNs >= 3_000_000_000L && received >= 5)
+            )
         if (degenerate) {
             lastDegenerateRecoveryNs = now
             windowStartNs = now
             received = 0
             rendered = 0
+            freshRendered = 0
         }
         return degenerate
     }
@@ -131,7 +142,7 @@ internal class VideoStats(
         TouchLatencyProbe.maxSendNs = 0
         Log.i(TAG, line)
         windowStartNs = now
-        received = 0; rendered = 0; recoveries = 0; bytes = 0; maxArrivalGapNs = 0
+        received = 0; rendered = 0; freshRendered = 0; recoveries = 0; bytes = 0; maxArrivalGapNs = 0
         touchSamples = 0; touchLatencySumNs = 0; maxTouchLatencyNs = 0
         decodeSamples = 0; late = 0
         return line
@@ -141,5 +152,6 @@ internal class VideoStats(
         const val TAG = "DiPlay-VideoStats"
         const val WINDOW_NS = 5_000_000_000L
         const val IDLE_GAP_NS = 2_000_000_000L // longer gaps are a static screen, not lag
+        const val HELD_OVER_GRACE_NS = 1_500_000_000L
     }
 }

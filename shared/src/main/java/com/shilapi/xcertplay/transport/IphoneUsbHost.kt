@@ -70,6 +70,7 @@ class IphoneUsbHost(
     private val usbManager: UsbManager,
     private val matcher: IphoneUsbMatcher,
     private val permissionAction: String = "${context.packageName}.IPHONE_USB_PERMISSION",
+    private val conservativeUsb: Boolean = false,
     private val onDiagnostic: (String) -> Unit = {},
 ) {
     private val appContext = context.applicationContext
@@ -99,6 +100,30 @@ class IphoneUsbHost(
     fun discover(): List<UsbDevice> =
         usbManager.deviceList.values.filter { matcher.matches(it.vendorId, it.productId) }
 
+    // On KitKat the framework flattens the interfaces and can only guess configuration 1.
+    // In conservative mode only trust a configuration number from a real descriptor.
+    private fun inspectConfiguration(device: UsbDevice, connection: UsbDeviceConnection?): CarPlayUsbConfiguration? {
+        if (!conservativeUsb || realSdkInt() >= 21) return IphoneCarPlayConfiguration.find(device, connection)
+        if (connection == null) return null
+        return IphoneCarPlayConfiguration.choose(KitKatUsbDescriptors.read(connection, conservativeUsb = true))
+    }
+
+    /** Single worker-only inspection. A failed open must not trigger a mode switch. */
+    internal fun inspectOnce(device: UsbDevice): CarPlayUsbConfiguration? {
+        val connection = usbManager.openDevice(device)
+            ?: throw IphoneUsbException.DeviceUnavailable("USB descriptor open failed")
+        try {
+            if (conservativeUsb && realSdkInt() < 21) {
+                val descriptors = KitKatUsbDescriptors.read(connection, conservativeUsb = true)
+                if (descriptors.isEmpty()) throw IphoneUsbException.DeviceUnavailable("USB descriptors unavailable")
+                return IphoneCarPlayConfiguration.choose(descriptors)
+            }
+            return inspectConfiguration(device, connection)
+        } finally {
+            connection.close()
+        }
+    }
+
     /** KitKat's UsbDevice snapshot may omit the CarPlay configuration; inspect endpoint 0 off-main. */
     internal fun inspectCarPlayConfigurationAsync(device: UsbDevice, executor: Executor,
         callback: (CarPlayUsbConfiguration?) -> Unit) {
@@ -106,13 +131,13 @@ class IphoneUsbHost(
             val configuration = try {
                 val connection = usbManager.openDevice(device)
                 if (connection != null) {
-                    try { IphoneCarPlayConfiguration.find(device, connection) } finally { connection.close() }
+                    try { inspectConfiguration(device, connection) } finally { connection.close() }
                 } else {
-                    IphoneCarPlayConfiguration.find(device, null)
+                    inspectConfiguration(device, null)
                 }
             } catch (_: Throwable) {
-                runCatching { IphoneCarPlayConfiguration.find(device, null) }.getOrNull()
-            } ?: runCatching { IphoneCarPlayConfiguration.find(device, null) }.getOrNull()
+                runCatching { inspectConfiguration(device, null) }.getOrNull()
+            } ?: runCatching { inspectConfiguration(device, null) }.getOrNull()
             callback(configuration)
         }
     }
@@ -183,7 +208,7 @@ class IphoneUsbHost(
                 var lastTransferred = -1
                 var success = false
                 var stalled = 0
-                val maxAttempts = 3
+                val maxAttempts = if (conservativeUsb) 1 else 3
                 for (attempt in 1..maxAttempts) {
                     lastTransferred = connection.controlTransfer(
                         USB_VENDOR_DEVICE_IN,
@@ -288,7 +313,7 @@ class IphoneUsbHost(
         // (iPhone re-enumerated; Android issued a new UsbDevice instance). Refresh from
         // the live device list and retry once before giving up.
         val connection = usbManager.openDevice(device)
-            ?: refreshDevice(device)?.let { usbManager.openDevice(it) }
+            ?: (if (conservativeUsb) null else refreshDevice(device)?.let { usbManager.openDevice(it) })
             ?: throw IphoneUsbException.DeviceUnavailable("UsbManager could not open the iPhone")
         try {
             operation(connection)
@@ -324,12 +349,12 @@ class IphoneUsbHost(
         }
         // Issue #112: stale UsbDevice after re-enumeration; try the fresh instance.
         val connection = usbManager.openDevice(device)
-            ?: refreshDevice(device)?.let { usbManager.openDevice(it) }
+            ?: (if (conservativeUsb) null else refreshDevice(device)?.let { usbManager.openDevice(it) })
             ?: throw IphoneUsbException.DeviceUnavailable("UsbManager could not open the iPhone")
         val sharedConnection = SharedUsbDeviceConnection.own(connection)
         var claimedInterface: UsbInterface? = null
         try {
-            val configuration = knownConfiguration ?: IphoneCarPlayConfiguration.find(device, connection)
+            val configuration = knownConfiguration ?: inspectConfiguration(device, connection)
                 ?: throw IphoneUsbException.Protocol(
                     "Re-enumerated iPhone exposes no USBMUX CarPlay configuration",
                 )
@@ -338,7 +363,7 @@ class IphoneUsbHost(
                     "target=${configuration.id} interfaces=${IphoneCarPlayConfiguration.describe(configuration)}",
             )
             val selected = LegacyUsbHostCompat.selectConfiguration(
-                sharedConnection, configuration, onDiagnostic = ::diagnosticLog,
+                sharedConnection, configuration, onDiagnostic = ::diagnosticLog, conservativeUsb = conservativeUsb,
             )
             diagnosticLog(
                 "setConfiguration target=${configuration.id} ok=${selected.selected} " +
@@ -362,7 +387,7 @@ class IphoneUsbHost(
                     "in=0x${endpoints.second.address.toString(16)}",
             )
             var muxClaim = claimUsbMuxWithRetry(sharedConnection, usbMux)
-            if (!muxClaim.claimed && muxClaim.errno == ERRNO_NO_SUCH_FILE) {
+            if (!conservativeUsb && !muxClaim.claimed && muxClaim.errno == ERRNO_NO_SUCH_FILE) {
                 // Issues #256/#286: on the Festa/Telechips unit the plain claim retries
                 // are not enough — the kernel never registered the just-selected
                 // configuration's interfaces (the same desync the direct path met in
@@ -382,7 +407,7 @@ class IphoneUsbHost(
                     muxClaim = claimUsbMuxWithRetry(sharedConnection, usbMux)
                 }
             }
-            val activeAfterClaim = LegacyUsbHostCompat.activeConfiguration(sharedConnection)
+            val activeAfterClaim = if (conservativeUsb) selected.activeConfiguration else LegacyUsbHostCompat.activeConfiguration(sharedConnection)
             diagnosticLog(
                 "usb mux claim iface=${usbMux.id} ok=${muxClaim.claimed} errno=${muxClaim.errno} " +
                     "target=${configuration.id} active=${activeAfterClaim ?: "unknown"}",
@@ -402,6 +427,7 @@ class IphoneUsbHost(
                 inEndpoint = endpoints.second,
                 onDiagnostic = onDiagnostic,
                 carPlayConfiguration = configuration,
+                conservativeUsb = conservativeUsb,
             )
         } catch (error: Throwable) {
             if (claimedInterface != null) {
@@ -429,7 +455,7 @@ class IphoneUsbHost(
     ): LegacyUsbHostCompat.ClaimResult {
         var result = LegacyUsbHostCompat.claim(connection, usbMux)
         var attempt = 1
-        while (!result.claimed && attempt < USB_CLAIM_MAX_ATTEMPTS) {
+        while (!conservativeUsb && !result.claimed && attempt < USB_CLAIM_MAX_ATTEMPTS) {
             attempt++
             diagnosticLog("usb mux claim retry attempt=$attempt iface=${usbMux.id}")
             try {
@@ -549,6 +575,7 @@ class Iap2UsbSession internal constructor(
     private val inEndpoint: UsbEndpoint,
     private val onDiagnostic: (String) -> Unit = {},
     internal val carPlayConfiguration: CarPlayUsbConfiguration? = null,
+    private val conservativeUsb: Boolean = false,
 ) : Closeable {
 
     private val stateLock = Any()
@@ -592,7 +619,7 @@ class Iap2UsbSession internal constructor(
             // typically after an abrupt teardown). Reset the port so the next discovery
             // sees a re-enumerated, sane device instead of failing every attempt.
             // Do NOT attempt a reset if the session is already aborted, detached or closed (issue #227).
-            if (transferred < 0 && !closed && !isAbortedOrDetached) {
+            if (!conservativeUsb && transferred < 0 && !closed && !isAbortedOrDetached) {
                 runCatching { LegacyUsbHostCompat.resetDevice(sharedConnection, onDiagnostic) }
             }
             throw IphoneUsbException.DeviceUnavailable(

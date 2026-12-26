@@ -129,7 +129,16 @@ internal class ClusterMapPresentation(
             textSize = 26f
             gravity = Gravity.CENTER
         }
-        root.addView(waitingLabel, FrameLayout.LayoutParams(videoParams))
+        root.addView(waitingLabel, FrameLayout.LayoutParams(
+            videoParams.width,
+            videoParams.height,
+            videoParams.gravity,
+        ).apply {
+            leftMargin = videoParams.leftMargin
+            topMargin = videoParams.topMargin
+            rightMargin = videoParams.rightMargin
+            bottomMargin = videoParams.bottomMargin
+        })
         turnCardView = ClusterTurnCardView(context).apply { visibility = View.GONE }
         root.addView(turnCardView, FrameLayout.LayoutParams(-1, -1))
         // Start with the placeholder visible; SurfaceView would otherwise cover the light

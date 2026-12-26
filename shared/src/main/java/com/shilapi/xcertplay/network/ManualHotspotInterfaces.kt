@@ -46,7 +46,7 @@ internal class ManualHotspotInterfaces(
             Collections.list(NetworkInterface.getNetworkInterfaces()).mapNotNull { iface ->
                 runCatching {
                     if (iface.isLoopback) null else HotspotInterfaceSnapshot(
-                        iface.name, iface.index, iface.isUp, Collections.list(iface.inetAddresses),
+                        iface.name, interfaceIndexOrZero(iface), iface.isUp, Collections.list(iface.inetAddresses),
                         wirelessInterfaceName(iface.name) || File("/sys/class/net/${iface.name}/wireless").isDirectory,
                     )
                 }.getOrNull()

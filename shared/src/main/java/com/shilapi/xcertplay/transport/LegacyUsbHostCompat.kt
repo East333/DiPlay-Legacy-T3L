@@ -68,11 +68,36 @@ internal object LegacyUsbHostCompat {
         connection: SharedUsbConnection,
         configuration: CarPlayUsbConfiguration,
         onDiagnostic: (String) -> Unit = {},
+        conservativeUsb: Boolean = false,
         nativeSelect: (Int, Int) -> Int = { fd, target -> LegacyUsbHostNative.setConfiguration(fd, target) },
     ): ConfigurationResult {
         val target = configuration.id
         val legacy = realSdkInt() <= Build.VERSION_CODES.P
         val before = activeConfiguration(connection)
+        if (conservativeUsb) {
+            // Avoid reconfiguring a live T3 link. The USBMUX and NCM claims still have to
+            // succeed before the caller can use it. An unresponsive device is left alone.
+            onDiagnostic("usb conservative configuration target=$target active=${before ?: "unknown"}")
+            if (before == null || target !in 1..255) return ConfigurationResult(false, null, before)
+            if (before == target) return ConfigurationResult(true, null, before)
+            // Only one selection path, no retries or port resets on error.
+            val errno = if (realSdkInt() < Build.VERSION_CODES.LOLLIPOP) {
+                val fd = runCatching { connection.fileDescriptor }.getOrDefault(-1)
+                if (fd < 0) return ConfigurationResult(false, null, before)
+                try { nativeSelect(fd, target) } catch (_: LinkageError) {
+                    return ConfigurationResult(false, null, before)
+                }
+            } else {
+                if (!runCatching { selectUsbConfiguration(connection, configuration) }.getOrDefault(false)) {
+                    return ConfigurationResult(false, null, before)
+                }
+                0
+            }
+            if (errno != 0) return ConfigurationResult(false, errno, before)
+            SystemClock.sleep(CONFIG_SETTLE_MILLIS)
+            val active = activeConfiguration(connection)
+            return ConfigurationResult(active == target, null, active)
+        }
         if (!legacy && before == target) {
             return ConfigurationResult(true, null, before)
         }

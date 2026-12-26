@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.transport
 
 import android.annotation.SuppressLint
 import android.os.Build
+import com.shilapi.xcertplay.compat.realSdkInt
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -128,7 +129,7 @@ object LockdownTlsEngineFactory {
                 )
             return context.createSSLEngine(PEER_HOST, PEER_PORT).apply {
                 useClientMode = true
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                if (realSdkInt() >= Build.VERSION_CODES.N) {
                     sslParameters = sslParameters.apply { endpointIdentificationAlgorithm = null }
                 }
                 // Verify the actual returned engine, not just a test instance: on some vendor

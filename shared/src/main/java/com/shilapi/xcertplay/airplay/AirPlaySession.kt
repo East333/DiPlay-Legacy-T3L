@@ -499,6 +499,9 @@ class AirPlaySession(
                 for (request in parsed.messages) {
                     val cseq = request.headers["cseq"] ?: "-"
                     val path = request.path.lowercase()
+                    if (cipher != null && request.method != "TEARDOWN") {
+                        AirPlayMediaActivity.onControlActivity()
+                    }
                     val handlerStartedNanos = System.nanoTime()
                     listener.onControlRequestStarted(request.method, request.path, cseq)
                     val showInDebugOverlay =

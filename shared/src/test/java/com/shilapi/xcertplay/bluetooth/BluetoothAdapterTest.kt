@@ -77,4 +77,11 @@ class BluetoothAdapterTest {
         assertFalse(hsae.isSupported())
         assertEquals("Hybrid(Android)", hybrid.getAdapterName())
     }
+
+    @Test
+    fun testUsbBtAdapterInitializesWithoutApi21Deque() {
+        val usbAdapter = com.shilapi.xcertplay.usbbt.UsbBtBluetoothAdapter(context)
+        assertFalse(usbAdapter.isEnabled())
+        assertEquals(null, usbAdapter.getConnectedDevice())
+    }
 }

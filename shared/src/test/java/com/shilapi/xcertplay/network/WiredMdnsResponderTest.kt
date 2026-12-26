@@ -14,6 +14,31 @@ class WiredMdnsResponderTest {
     private val multicastAddress = InetAddress.getByName("ff02::fb").address
     private val responder = WiredMdnsResponder("DiPlay Test", "fe80::1", 7000, mapOf("features" to "0x1"))
 
+    @Test fun announcementIncludesActualPortServiceAndIpv6WithoutQuestion() {
+        val sender = WiredMdnsResponder("DiPlay Test", "fe80::1", 7009, mapOf("features" to "0x1"))
+        val frame = requireNotNull(EthernetIpv6Codec.parseIpv6(sender.announcement(hostMac)))
+        val packet = frame.ipv6
+        assertArrayEquals(multicastAddress, packet.copyOfRange(24, 40))
+        assertArrayEquals(byteArrayOf(0x33, 0x33, 0, 0, 0, 0xfb.toByte()), frame.destinationMac)
+        assertValidChecksum(packet)
+        assertEquals(5353, u16(packet, 42))
+        assertEquals(0x8400, u16(packet, 50))
+        assertEquals(0, u16(packet, 52))
+        assertEquals(4, u16(packet, 54))
+        var offset = 60
+        for (type in listOf(12, 33, 16, 28)) {
+            while (packet[offset].toInt() != 0) offset += 1 + (packet[offset].toInt() and 255)
+            offset++
+            assertEquals(type, u16(packet, offset))
+            val size = u16(packet, offset + 8)
+            offset += 10
+            if (type == 33) assertEquals(7009, u16(packet, offset + 4))
+            if (type == 28) assertArrayEquals(hostAddress, packet.copyOfRange(offset, offset + size))
+            offset += size
+        }
+        assertEquals(packet.size, offset)
+    }
+
     @Test fun nonQuQueryReturnsUnicastAndMulticastWithValidUdpChecksums() {
         val answers = answer(query("_airplay._tcp.local", qu = false))
         assertEquals(2, answers.size)

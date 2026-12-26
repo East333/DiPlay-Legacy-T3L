@@ -42,7 +42,7 @@ internal class LegacyExistingWifi(
             val iface = address?.let { target -> Collections.list(NetworkInterface.getNetworkInterfaces())
                 .firstOrNull { it.isUp && !it.isLoopback && Collections.list(it.inetAddresses).contains(target) } }
             if (address != null && iface != null) {
-                val addresses = existingWifiHostAddresses(Collections.list(iface.inetAddresses), iface.index)
+                val addresses = existingWifiHostAddresses(Collections.list(iface.inetAddresses), interfaceIndexOrZero(iface))
                 val info = wifi.connectionInfo
                 val bssid = info?.bssid
                 val apBssid = parseAccessPointAddress(bssid)

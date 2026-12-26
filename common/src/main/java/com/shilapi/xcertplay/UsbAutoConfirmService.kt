@@ -4,12 +4,14 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.shilapi.xcertplay.compat.realSdkInt
 
 /**
  * An accessibility service to automatically check "Always allow / Use by default"
@@ -43,20 +45,22 @@ class UsbAutoConfirmService : AccessibilityService() {
             if (!isTargetPrompt(texts.joinToString(" "), appLabel)) return
             // Check optional "always allow / default" checkbox on legacy & modern ROMs
             visit(root) { node ->
+                val viewId = if (realSdkInt() >= Build.VERSION_CODES.JELLY_BEAN_MR2) node.viewIdResourceName else null
                 val className = node.className?.toString().orEmpty()
                 val isCheckBox = node.isCheckable || className.contains("CheckBox", ignoreCase = true)
                 isCheckBox && !node.isChecked && node.isEnabled &&
-                    (node.viewIdResourceName == "android:id/alwaysUse" ||
-                        node.viewIdResourceName?.endsWith(":id/alwaysUse") == true ||
-                        node.viewIdResourceName?.endsWith(":id/check") == true ||
+                    (viewId == "android:id/alwaysUse" ||
+                        viewId?.endsWith(":id/alwaysUse") == true ||
+                        viewId?.endsWith(":id/check") == true ||
                         node.isCheckable) &&
                     node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }
             val confirmed = visit(root) { node ->
+                val viewId = if (realSdkInt() >= Build.VERSION_CODES.JELLY_BEAN_MR2) node.viewIdResourceName else null
                 val label = node.text?.toString()?.trim()
                 node.isEnabled && node.isClickable &&
-                    (node.viewIdResourceName == "android:id/button1" ||
-                        node.viewIdResourceName?.endsWith(":id/button1") == true ||
+                    (viewId == "android:id/button1" ||
+                        viewId?.endsWith(":id/button1") == true ||
                         (label != null && CONFIRM_LABELS.any { it.equals(label, ignoreCase = true) })) &&
                     node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             }

@@ -8,6 +8,7 @@ import android.media.AudioFormat as AndroidAudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
@@ -1143,9 +1144,10 @@ private class VideoDecoder(
     private var lastConfig: VideoJob.Config? = null
     private var renderedFrameLogged = false
     private var submittedFrameLogged = false
-    // API 17 (Android 4.2) decoders often ignore csd-0/csd-1; the first frame
-    // must carry SPS/PPS in-band or it fails to decode. Set on configure.
+    // API 17-19 decoders often ignore csd-0/csd-1 or need SPS/PPS before IDR
+    // access units after pauses/recoveries. Cached on configure.
     private var inBandSpsPps: ByteArray? = null
+    private var firstFrameNeedsInBandSpsPps = false
     private var duplicateConfigLogged = false
     private var failureReports = 0
     private val referenceChain = VideoReferenceChain()
@@ -1306,7 +1308,10 @@ private class VideoDecoder(
                     // degenerate recovery nor the keyframe loop may fire.
                     if (!reverseSuspended) {
                         if (outputSurface != null && stats.shouldRecoverDegeneratePipeline()) {
-                            recover("pipeline receiving frames but 0 rendered", allowRebuild = false)
+                            recover(
+                                "pipeline receiving frames but 0 rendered",
+                                allowRebuild = legacyRebuildOnVideoStall(realSdkInt()),
+                            )
                         } else if (referenceChain.needsKeyFrame && lastConfig != null && outputSurface != null) {
                             requestKeyFrameIfDue()
                         }
@@ -1391,11 +1396,12 @@ private class VideoDecoder(
                 START_CODE + sps + START_CODE + pps
             } else null
         } else null
+        firstFrameNeedsInBandSpsPps = inBandSpsPps != null
         val attempts = when {
             nativeSizing -> {
                 Log.w(TAG, "default hardware decoder for $mime needs native port sizing on this device; trying hardware without forced input size first")
                 listOf(DecoderAttempt(codecName = null, tuned = false)) +
-                    software?.let { listOf(DecoderAttempt(it, tuned = false)) }.orEmpty()
+                    fallbackDecoderNames(mime, software).map { DecoderAttempt(it, tuned = false) }
             }
             defaultBroken && software != null -> {
                 Log.w(TAG, "default hardware decoder for $mime is known broken on this device; prioritizing software decoder: $software")
@@ -1408,13 +1414,17 @@ private class VideoDecoder(
                 listOf(
                     DecoderAttempt(codecName = null, tuned = true),
                     DecoderAttempt(codecName = null, tuned = false),
-                ) + software?.let { listOf(DecoderAttempt(it, tuned = false)) }.orEmpty()
+                ) + fallbackDecoderNames(mime, software).map { DecoderAttempt(it, tuned = false) }
             }
         }
         var next: MediaCodec? = null
+        var selectedAttempt: DecoderAttempt? = null
         for (attempt in attempts) {
             next = tryConfigure(mime, csd, surface, attempt)
-            if (next != null) break
+            if (next != null) {
+                selectedAttempt = attempt
+                break
+            }
         }
         if (next == null) {
             report("decoder configuration failed mime=$mime size=${width}x$height")
@@ -1423,7 +1433,7 @@ private class VideoDecoder(
         renderedFrameLogged = false
         submittedFrameLogged = false
         if (next != null) {
-            val decoderName = safeDecoderName(next)
+            val decoderName = selectedAttempt?.codecName ?: safeDecoderName(next)
             report("decoder=$decoderName mime=$mime size=${width}x$height")
             Log.i(
                 TAG,
@@ -1432,9 +1442,9 @@ private class VideoDecoder(
         }
     }
 
-    /** MediaCodec.getName() only exists on API 21+; on older devices it throws NoSuchMethodError. */
+    /** MediaCodec.getName() was added in API 18; catch LinkageError on faked 4.2 ROMs. */
     private fun safeDecoderName(codec: MediaCodec): String =
-        if (realSdkInt() >= Build.VERSION_CODES.LOLLIPOP) {
+        if (realSdkInt() >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
             runCatching { codec.name }.getOrDefault("unknown")
         } else {
             "unknown"
@@ -1503,22 +1513,35 @@ private class VideoDecoder(
         return defaultDecoder.startsWith("OMX.k3.video.decoder", ignoreCase = true)
     }
 
+    @Suppress("DEPRECATION")
+    private fun legacyCodecs(): List<MediaCodecInfo> {
+        if (realSdkInt() < 16) return emptyList()
+        val count = runCatching { MediaCodecList.getCodecCount() }.getOrDefault(0)
+        return (0 until count).mapNotNull { i ->
+            runCatching { MediaCodecList.getCodecInfoAt(i) }.getOrNull()
+        }
+    }
+
+    private fun fallbackDecoderNames(mime: String, software: String?): List<String> {
+        val sdkInt = realSdkInt()
+        if (sdkInt > Build.VERSION_CODES.KITKAT) return software?.let(::listOf).orEmpty()
+        val defaultName = defaultDecoderName(mime)
+        val candidates = legacyCodecs()
+            .filter { !it.isEncoder && mime in it.supportedTypes }
+            .map { it.name }
+            .filterNot { it == defaultName }
+        return legacyFallbackDecoderOrder(candidates, software, sdkInt)
+    }
+
     private fun defaultDecoderName(mime: String): String? {
         if (realSdkInt() >= Build.VERSION_CODES.Q) {
             return MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull {
                 !it.isEncoder && mime in it.supportedTypes
             }?.name
         }
-        if (realSdkInt() >= 16) {
-            @Suppress("DEPRECATION")
-            return (0 until MediaCodecList.getCodecCount()).mapNotNull { i ->
-                @Suppress("DEPRECATION")
-                MediaCodecList.getCodecInfoAt(i)
-            }.firstOrNull {
-                !it.isEncoder && mime in it.supportedTypes
-            }?.name
-        }
-        return null
+        return legacyCodecs().firstOrNull {
+            !it.isEncoder && mime in it.supportedTypes
+        }?.name
     }
 
     private fun softwareDecoderName(mime: String): String? {
@@ -1531,16 +1554,9 @@ private class VideoDecoder(
         // Use the API 16 getCodecCount/getCodecInfoAt to find the software decoder
         // (OMX.google.*). Without this, a hardware decoder rejection on T3 has no
         // fallback and video fails entirely.
-        if (realSdkInt() >= 16) {
-            @Suppress("DEPRECATION")
-            return (0 until MediaCodecList.getCodecCount()).mapNotNull { i ->
-                @Suppress("DEPRECATION")
-                MediaCodecList.getCodecInfoAt(i)
-            }.firstOrNull {
-                !it.isEncoder && it.name.startsWith("OMX.google.") && mime in it.supportedTypes
-            }?.name
-        }
-        return null
+        return legacyCodecs().firstOrNull {
+            !it.isEncoder && it.name.startsWith("OMX.google.") && mime in it.supportedTypes
+        }?.name
     }
 
     private fun createDecoder(mime: String): MediaCodec {
@@ -1695,14 +1711,24 @@ private class VideoDecoder(
                 "video decoder first input avcc=${nalus.size} annexB=${annexB.size}",
             )
         }
-        // API 17: prepend SPS/PPS in-band to the first frame; old decoders
-        // ignore csd-0/csd-1 and fail to decode without it.
+        // API <= 19: prepend SPS/PPS in-band to the first frame and to any subsequent
+        // IDR frame that does not already carry an SPS NAL.
         val spsPps = inBandSpsPps
-        val frameData = if (spsPps != null) {
-            inBandSpsPps = null
-            Log.i(TAG, "video decoder prepending SPS/PPS in-band to first frame (${spsPps.size} bytes)")
+        val prependSpsPps = spsPps != null && legacyShouldPrependInBandSpsPps(
+            annexB = annexB,
+            codec = config.codec,
+            firstFrameAfterConfigure = firstFrameNeedsInBandSpsPps,
+        )
+        val frameData = if (prependSpsPps && spsPps != null) {
+            if (firstFrameNeedsInBandSpsPps) {
+                Log.i(TAG, "video decoder prepending SPS/PPS in-band to first frame (${spsPps.size} bytes)")
+            }
+            firstFrameNeedsInBandSpsPps = false
             spsPps + annexB
-        } else annexB
+        } else {
+            firstFrameNeedsInBandSpsPps = false
+            annexB
+        }
         val index = VideoInputPump.acquire(
             running = { running }, drain = { drainOutput(codec) },
             dequeue = { codec.dequeueInputBuffer(INPUT_TIMEOUT_US) },
@@ -1752,10 +1778,15 @@ private class VideoDecoder(
                 // rebuild even though a keyframe wait is already in progress — on the
                 // T3 unit the requested keyframes never unstick the wedged decoder,
                 // so the wait never clears and the plain path never rebuilds.
+                val legacyRebuild = legacyRebuildOnVideoStall(realSdkInt())
                 val forceRebuild = !reverseSuspended && stallRebuildTracker.onStall()
                 val reason = "video decoder output stalled: $consecutiveInputWithoutOutput frames queued without output" +
-                    if (forceRebuild) " (repeated stalls; forcing decoder rebuild)" else ""
-                recover(reason, allowRebuild = false, forceRebuild = forceRebuild)
+                    when {
+                        forceRebuild -> " (repeated stalls; forcing decoder rebuild)"
+                        legacyRebuild -> " (rebuilding legacy decoder)"
+                        else -> ""
+                    }
+                recover(reason, allowRebuild = legacyRebuild, forceRebuild = forceRebuild)
                 return
             }
         }
@@ -1806,8 +1837,13 @@ private class VideoDecoder(
 
     private fun drainOutput(codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
+        val timeoutUs = legacyVideoDrainTimeoutUs(
+            hasRenderedFrame = renderedFrameLogged,
+            sdkInt = realSdkInt(),
+            legacyTimeoutUs = LEGACY_FIRST_FRAME_DRAIN_TIMEOUT_US,
+        )
         while (running) {
-            val index = codec.dequeueOutputBuffer(info, 0)
+            val index = codec.dequeueOutputBuffer(info, timeoutUs)
             when {
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> return
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> logOutputFormat(codec.outputFormat)
@@ -1837,11 +1873,13 @@ private class VideoDecoder(
                         codec.releaseOutputBuffer(index, render)
                     }
                     if (shown) {
-                        stats.onRendered()
-                        consecutiveInputWithoutOutput = 0
-                        staleFramesDropped = 0
-                        stallRebuildTracker.onOutput()
-                        lastOutputRenderedNs = now
+                        stats.onRendered(heldOverGap = heldOverGap)
+                        if (!heldOverGap) {
+                            consecutiveInputWithoutOutput = 0
+                            staleFramesDropped = 0
+                            stallRebuildTracker.onOutput()
+                            lastOutputRenderedNs = now
+                        }
                     }
                     if (shown && !renderedFrameLogged) {
                         renderedFrameLogged = true
@@ -1909,6 +1947,7 @@ private class VideoDecoder(
         const val TAG = "xcertplay-usb"
         const val MAX_INPUT_SIZE = 8 * 1024 * 1024
         const val INPUT_TIMEOUT_US = 10_000L
+        const val LEGACY_FIRST_FRAME_DRAIN_TIMEOUT_US = 5_000L
         const val MAX_FRAME_AGE_NS = 800_000_000L
         // A paced frame more than this ahead is treated as a bad mapping and shown at once.
         const val MAX_PACING_AHEAD_NS = 1_000_000_000L
@@ -2264,8 +2303,10 @@ private class AudioRenderer(
             @Suppress("DEPRECATION")
             return runCatching {
                 (0 until MediaCodecList.getCodecCount()).mapNotNull { i ->
-                    @Suppress("DEPRECATION")
-                    MediaCodecList.getCodecInfoAt(i)
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        MediaCodecList.getCodecInfoAt(i)
+                    }.getOrNull()
                 }.firstOrNull {
                     !it.isEncoder && it.name.startsWith("OMX.google.") && mime in it.supportedTypes
                 }?.name

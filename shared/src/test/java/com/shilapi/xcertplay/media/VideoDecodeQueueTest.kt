@@ -139,4 +139,31 @@ class VideoDecodeQueueTest {
         lowStats.onReceived(100)
         assertTrue(lowStats.shouldRecoverDegeneratePipeline())
     }
+
+    @Test fun heldOverPreGapFrameDoesNotMaskPostGapDecoderStall() {
+        var now = 1_000_000_000L
+        val stats = VideoStats(nanoTime = { now })
+
+        // Post-gap wake-up pops one held-over pre-gap frame out of the DPB,
+        // then 30 new frames arrive with zero fresh output.
+        now += 1_000_000_000L
+        stats.onRendered(heldOverGap = true)
+        repeat(30) { stats.onReceived(100) }
+
+        // Still inside the 1.5s grace period after the held-over frame: do not false-trigger.
+        now += 1_000_000_000L
+        assertFalse(stats.shouldRecoverDegeneratePipeline())
+
+        // Once 1.5s elapses with still zero fresh frames decoded, degenerate recovery must fire.
+        now += 500_000_000L
+        assertTrue(stats.shouldRecoverDegeneratePipeline())
+
+        // Once a fresh post-gap frame renders, recovery must stay off.
+        now += 3_000_000_000L
+        stats.onRendered(heldOverGap = true)
+        stats.onRendered(heldOverGap = false)
+        repeat(30) { stats.onReceived(100) }
+        now += 2_000_000_000L
+        assertFalse(stats.shouldRecoverDegeneratePipeline())
+    }
 }

@@ -47,4 +47,14 @@ class AirPlayMediaActivityTest {
         nowNanos += 10_000L * 1_000_000L
         assertTrue("still streaming inside the window", AirPlayMediaActivity.recentFor(15_000))
     }
+
+    @Test fun authenticatedControlActivityAlsoKeepsTheLinkAliveWithinWindow() {
+        installClock()
+        AirPlayMediaActivity.onControlActivity()
+        assertTrue(AirPlayMediaActivity.recentFor(15_000))
+        nowNanos += 10_000L * 1_000_000L
+        assertTrue(AirPlayMediaActivity.recentFor(15_000))
+        nowNanos += 5_000L * 1_000_000L
+        assertFalse(AirPlayMediaActivity.recentFor(15_000))
+    }
 }

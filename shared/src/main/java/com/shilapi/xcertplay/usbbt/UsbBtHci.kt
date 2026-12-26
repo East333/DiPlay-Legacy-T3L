@@ -67,7 +67,7 @@ class UsbBtHci private constructor(
     private val eventEndpoint: UsbEndpoint,
     private val aclInEndpoint: UsbEndpoint,
     private val aclOutEndpoint: UsbEndpoint,
-) : AutoCloseable {
+) : java.io.Closeable {
 
     /** Outcome of an HCI operation. */
     sealed class HciResult<out T> {

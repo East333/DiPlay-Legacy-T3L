@@ -128,7 +128,7 @@ internal class LegacyWifiP2pGroupManager(
                 val hostAddress = networkInterface?.let { iface ->
                     wirelessHostAddress(
                         addresses = Collections.list(iface.inetAddresses),
-                        interfaceIndex = iface.index,
+                        interfaceIndex = interfaceIndexOrZero(iface),
                         preferIpv4 = true,
                     )
                 } ?: connectionAddress

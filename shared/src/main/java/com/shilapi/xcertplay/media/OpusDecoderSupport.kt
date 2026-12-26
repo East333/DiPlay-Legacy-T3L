@@ -24,8 +24,10 @@ object OpusDecoderSupport {
         } else if (realSdkInt() >= 21) {
             @Suppress("DEPRECATION")
             (0 until MediaCodecList.getCodecCount()).any { i ->
-                @Suppress("DEPRECATION")
-                val info = MediaCodecList.getCodecInfoAt(i)
+                val info = runCatching {
+                    @Suppress("DEPRECATION")
+                    MediaCodecList.getCodecInfoAt(i)
+                }.getOrNull() ?: return@any false
                 !info.isEncoder && info.supportedTypes.any {
                     it.equals("audio/opus", ignoreCase = true)
                 }

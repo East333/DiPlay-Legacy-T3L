@@ -134,8 +134,25 @@ class UsbBtBluetoothAdapter(
     /** ACL handle -> active user count (RFCOMM streams sharing one ACL). */
     private val aclRefCount = ConcurrentHashMap<Int, AtomicInteger>()
 
-    /** BD_ADDRs in most-recently-connected order (for getConnectedDevice). */
-    private val connectedOrder = java.util.concurrent.ConcurrentLinkedDeque<String>()
+    /** BD_ADDRs in most-recently-connected order (for getConnectedDevice). Uses API 9 ArrayDeque for 4.2-4.4. */
+    private val connectedOrder = java.util.ArrayDeque<String>()
+
+    private fun recordConnectedPeer(key: String) = synchronized(connectedOrder) {
+        connectedOrder.remove(key)
+        connectedOrder.addLast(key)
+    }
+
+    private fun removeConnectedPeer(key: String) = synchronized(connectedOrder) {
+        connectedOrder.remove(key)
+    }
+
+    private fun clearConnectedPeers() = synchronized(connectedOrder) {
+        connectedOrder.clear()
+    }
+
+    private fun latestConnectedPeer(): String? = synchronized(connectedOrder) {
+        connectedOrder.peekLast()
+    }
 
     /** ACL handle -> whether link encryption has been verified on this ACL. */
     private val encryptedHandles = ConcurrentHashMap<Int, Boolean>()
@@ -373,7 +390,7 @@ class UsbBtBluetoothAdapter(
     }
 
     override fun getConnectedDevice(): CarPlayBluetoothDevice? {
-        val addr = connectedOrder.peekLast() ?: return null
+        val addr = latestConnectedPeer() ?: return null
         return CarPlayBluetoothDevice(name = "iPhone ($addr)", address = addr, isConnected = true)
     }
 
@@ -545,7 +562,7 @@ class UsbBtBluetoothAdapter(
         aclRefCount.remove(handle)
         aclHandleByAddr.entries.find { it.value == handle }?.let { entry ->
             aclHandleByAddr.remove(entry.key)
-            connectedOrder.remove(entry.key)
+            removeConnectedPeer(entry.key)
         }
         inboundHandles.remove(handle)
         encryptedHandles.remove(handle)
@@ -594,8 +611,7 @@ class UsbBtBluetoothAdapter(
             val handle = pending.handle
             aclHandleByAddr[key] = handle
             aclRefCount.getOrPut(handle) { AtomicInteger(0) }.incrementAndGet()
-            connectedOrder.remove(key)
-            connectedOrder.addLast(key)
+            recordConnectedPeer(key)
             Log.i(TAG, "ACL up: $bdAddr handle=0x${handle.toString(16)}")
             UsbBtLog.log(appContext, TAG, "ACL created: $bdAddr handle=0x${handle.toString(16)}")
             return handle
@@ -669,7 +685,7 @@ class UsbBtBluetoothAdapter(
         aclRefCount.remove(handle)
         aclHandleByAddr.entries.find { it.value == handle }?.let { entry ->
             aclHandleByAddr.remove(entry.key)
-            connectedOrder.remove(entry.key)
+            removeConnectedPeer(entry.key)
         }
         rfcommLayers.remove(handle)?.let { runCatching { it.close() } }
         activeStreams.remove(handle)?.let { runCatching { it.close() } }
@@ -751,8 +767,7 @@ class UsbBtBluetoothAdapter(
                             val key = cc.bdAddr.uppercase()
                             if (cc.status == 0) {
                                 aclHandleByAddr[key] = cc.handle
-                                connectedOrder.remove(key)
-                                connectedOrder.addLast(key)
+                                recordConnectedPeer(key)
                                 if (pendingAcl[key] == null) {
                                     inboundHandles.add(cc.handle)
                                     aclRefCount.getOrPut(cc.handle) { AtomicInteger(0) }.incrementAndGet()
@@ -962,7 +977,7 @@ class UsbBtBluetoothAdapter(
             }
         }
         aclRefCount.clear()
-        connectedOrder.clear()
+        clearConnectedPeers()
         pendingAcl.clear()
         encryptedHandles.clear()
         authLatches.values.forEach { it.countDown() }

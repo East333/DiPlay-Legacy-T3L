@@ -115,6 +115,25 @@ object MediaCodecSupport {
         return false
     }
 
+    /** True when an Annex B H.264 access unit already carries an SPS (NAL type 7). */
+    fun containsAvcSps(annexB: ByteArray): Boolean {
+        var cursor = 0
+        while (cursor + 3 < annexB.size) {
+            val prefix = when {
+                annexB[cursor] != 0.toByte() || annexB[cursor + 1] != 0.toByte() -> 0
+                annexB[cursor + 2] == 1.toByte() -> 3
+                annexB[cursor + 2] == 0.toByte() && annexB[cursor + 3] == 1.toByte() -> 4
+                else -> 0
+            }
+            if (prefix > 0 && cursor + prefix < annexB.size) {
+                val header = annexB[cursor + prefix].toInt() and 255
+                if (header and 31 == 7) return true
+                cursor += prefix
+            } else cursor++
+        }
+        return false
+    }
+
     /** Wraps one raw AAC-LC access unit in an MPEG-4 ADTS frame. */
     fun adtsFrame(accessUnit: ByteArray, sampleRate: Int, channels: Int): ByteArray {
         val frequencyIndex = aacFrequencyIndex(sampleRate)

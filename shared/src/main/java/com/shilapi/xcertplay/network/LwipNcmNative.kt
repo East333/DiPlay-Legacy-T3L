@@ -53,6 +53,17 @@ class LwipNcmNative(
     }
 
     @Synchronized
+    fun ownsTcpRelay(clientPort: Int, serverPort: Int): Boolean {
+        val handle = nativeHandle
+        if (handle == 0L || clientPort !in 1..65535 || serverPort !in 1..65535) return false
+        return try {
+            nativeOwnsTcpRelay(handle, clientPort, serverPort)
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+    }
+
+    @Synchronized
     fun getSnapshot(): String {
         val handle = nativeHandle
         if (handle == 0L) return "lwip uninitialized"
@@ -72,5 +83,6 @@ class LwipNcmNative(
     private external fun nativeInputFrame(handle: Long, frame: ByteArray, length: Int)
     private external fun nativeRegisterPort(handle: Long, port: Int, isTcp: Boolean)
     private external fun nativeGetSnapshot(handle: Long): String
+    private external fun nativeOwnsTcpRelay(handle: Long, clientPort: Int, serverPort: Int): Boolean
     private external fun nativeDestroy(handle: Long)
 }

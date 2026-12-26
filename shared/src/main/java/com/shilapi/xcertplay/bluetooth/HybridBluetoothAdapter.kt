@@ -26,18 +26,17 @@ class HybridBluetoothAdapter(
     }
 
     override fun enable(): Boolean {
+        // USB dongle: enable directly whenever plugged in, without poking a
+        // dead/stubbed Android Bluetooth adapter or audio-only vendor stack
+        // (e.g. Allwinner T3/T3L with standalone MCU Bluetooth app).
+        if (usbDongle?.isSupported() == true) {
+            return usbDongle.enable()
+        }
         var ok = false
         if (hsae.isSupported()) {
             ok = hsae.enable()
         }
         if (android.enable()) ok = true
-        // USB dongle: enable whenever one is plugged in. Previously this only
-        // ran when neither HSAE nor Android existed, so on T3 (HSAE present
-        // but audio-only) the dongle was never enabled and wireless could
-        // never reach it (P0-1). Plugging in a dongle is itself the opt-in.
-        if (usbDongle?.isSupported() == true) {
-            return usbDongle.enable()
-        }
         return ok
     }
 

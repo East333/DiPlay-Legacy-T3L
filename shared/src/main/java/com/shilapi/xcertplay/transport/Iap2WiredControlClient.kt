@@ -38,6 +38,10 @@ class Iap2WiredControlClient(
          * instead of idling until the USB stack wedges. Defaults to disabled.
          */
         airPlayTcpArrived: () -> Boolean = { true },
+        startupWindowMillis: (() -> Long)? = null,
+        usbOutReady: (() -> Boolean)? = null,
+        probeUsbOut: () -> Unit = {},
+        controlConnected: () -> Boolean = { false },
         /**
          * Issue #134: whether AirPlay media is still arriving. The peer-silence reset may only fire
          * while iAP2 is quiet **and** this reports no recent media, otherwise a working session is torn
@@ -75,6 +79,8 @@ class Iap2WiredControlClient(
         var carPlayStartSessions = 0
         var startSessionNanos = 0L
         val loopStartNanos = System.nanoTime()
+        val field = usbOutReady?.let { UsbStartWindow() }
+        var availabilitySeen = false
         /** Reports the "media alive" decision once per run so a quiet control channel cannot spam. */
         var keptLinkAfterSilence = false
         // Issue #84/#61: the live loop previously had no dead-link detection — once the
@@ -99,7 +105,29 @@ class Iap2WiredControlClient(
                     onProgress("iap2 wired startup timed out waiting for CarPlay availability")
                     return Iap2WiredControlResult(Iap2WiredControlTerminal.TIMED_OUT, stage, forwardedFrames, carPlayStartSessions)
                 }
-                val pollTimeout = vehicleStatus.pollTimeout(location.pollTimeout(minOf(remaining, startupRemaining)))
+                val poll = vehicleStatus.pollTimeout(location.pollTimeout(minOf(remaining, startupRemaining)))
+                val starting = field != null && (carPlayStartSessions == 0 || !airPlayTcpArrived())
+                // Keep draining iAP2 while USB OUT warms up. Do not sleep on the control channel.
+                if (starting && field != null && usbOutReady != null) {
+                    val elapsed = (System.nanoTime() - loopStartNanos) / NANOS_PER_MILLISECOND
+                    val ready = usbOutReady()
+                    when (field.step(elapsed, availabilitySeen, ready, controlConnected())) {
+                        UsbStartWindow.Action.PROBE -> {
+                            onProgress("T3L checking USB OUT elapsedMs=$elapsed")
+                            probeUsbOut()
+                        }
+                        UsbStartWindow.Action.START, UsbStartWindow.Action.RESTART -> {
+                            onProgress("T3L starting AirPlay ready=$ready elapsedMs=$elapsed previous=$carPlayStartSessions")
+                            send(carPlayStartSession(endpoint), deadlineNanos)
+                            stage = Iap2WiredControlStage.CARPLAY_START_SENT
+                            carPlayStartSessions++
+                            if (startSessionNanos == 0L) startSessionNanos = System.nanoTime()
+                            onProgress("iap2 tx=0x4301 carplay-start-session")
+                        }
+                        UsbStartWindow.Action.WAIT -> Unit
+                    }
+                }
+                val pollTimeout = if (starting) minOf(poll, 350L) else poll
                 val incoming = try {
                     session.recv(pollTimeout)
                 } catch (failure: IOException) {
@@ -136,7 +164,7 @@ class Iap2WiredControlClient(
                     // re-send 0x4300 CarPlayAvailability because it assumes the session was already
                     // announced. If 0x4300 has not arrived after a short grace period (2.5s), send
                     // 0x4301 CarPlayStartSession proactively to trigger the AirPlay TCP connection.
-                    if (carPlayStartSessions == 0 &&
+                    if (field == null && carPlayStartSessions == 0 &&
                         (System.nanoTime() - loopStartNanos) >= PROACTIVE_START_SESSION_DELAY_MILLIS * NANOS_PER_MILLISECOND
                     ) {
                         onProgress("iap2 availability wait grace period elapsed (2.5s); proactively sending carplay-start-session (0x4301)")
@@ -179,10 +207,11 @@ class Iap2WiredControlClient(
                     }
                     // Issue #95: iPhone alive on iAP2 but no AirPlay TCP — fail fast with a
                     // clear message instead of idling until the USB stack wedges.
+                    val window = startupWindowMillis?.invoke() ?: WIRED_FIRST_TCP_MILLIS
                     if (carPlayStartSessions > 0 && !airPlayTcpArrived() &&
-                        System.nanoTime() - startSessionNanos >= WIRED_FIRST_TCP_MILLIS * NANOS_PER_MILLISECOND
+                        System.nanoTime() - startSessionNanos >= window * NANOS_PER_MILLISECOND
                     ) {
-                        onProgress("iap2 wired no AirPlay TCP ${WIRED_FIRST_TCP_MILLIS}ms after carplay-start-session")
+                        onProgress("iap2 wired no active AirPlay session after ${window}ms")
                         return Iap2WiredControlResult(
                             Iap2WiredControlTerminal.NO_AIRPLAY_TCP,
                             stage,
@@ -198,6 +227,8 @@ class Iap2WiredControlClient(
                     CARPLAY_AVAILABILITY -> {
                         onProgress("iap2 rx=0x4300 carplay-availability")
                         onProgress(carPlayAvailabilitySummary(incoming.payload))
+                        availabilitySeen = true
+                        if (field != null && carPlayStartSessions == 0) continue
                         // LIVI sends its wired answer on every availability notification; do not gate it on
                         // the phone's advertised availability boolean.
                         send(carPlayStartSession(endpoint), deadlineNanos)

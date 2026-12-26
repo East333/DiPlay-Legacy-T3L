@@ -113,7 +113,7 @@ class LwipNcmBridge(
             isDaemon = true
             start()
         }
-        txQueue.clear()
+        // This is a single-use bridge. The initial NA and early replies are already queued.
         ncmTxThread = Thread(::runNcmTx, "ncm-lwip-tx").apply {
             isDaemon = true
             start()
@@ -121,7 +121,7 @@ class LwipNcmBridge(
     }
 
     /** Ports with a live listener this session; TCP to any other port is stale traffic. */
-    private val registeredTcpPorts = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    private val registeredTcpPorts = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Int, Boolean>())
     /** Issue #270: TCP packets aimed at a previous session's dataPort, counted for diagnosis. */
     val stalePortTcpPackets = AtomicInteger(0)
     private var stalePortLogBudget = 4
@@ -148,9 +148,49 @@ class LwipNcmBridge(
         enqueueTxFrame(frame, tag = "lwip")
     }
 
+    private val discovery = WiredDiscoveryWindow()
+    private val rejectedLocalConnections = AtomicInteger()
+    @Volatile var controlAccepted = false
+        private set
+
+    fun recordControlAccept() {
+        controlAccepted = true
+        discovery.stop()
+    }
+
+    internal fun ownsControlSocket(socket: java.net.Socket): Boolean {
+        val matched = running.get() && socket.inetAddress == socket.localAddress &&
+            socket.inetAddress.isLoopbackAddress && lwipNative.ownsTcpRelay(socket.port, socket.localPort)
+        if (!matched && running.get() && rejectedLocalConnections.incrementAndGet() <= 3) {
+            runCatching { onDebugLog("T3L ignored non-relay TCP connection port=${socket.localPort}") }
+        }
+        return matched
+    }
+
+    fun startDiscovery() {
+        if (!controlAccepted) discovery.arm(System.nanoTime())
+    }
+
+    // Run on the existing TX worker, outside lwIP's native core lock. Never block USB RX.
+    private fun refreshIfDue() {
+        if (!discovery.pending || controlAccepted) return
+        val attempt = discovery.poll(System.nanoTime()) ?: return
+        sendUnsolicitedNeighborAdvertisement(force = true, targetMac = allNodesMac)
+        val frame = runCatching { mdnsResponder?.announcement(hostMac) }.getOrNull()
+        val queued = frame != null && frame.size <= 1514 && enqueueTxFrame(frame, "mdns-announce")
+        runCatching { onDebugLog("T3L discovery attempt=$attempt mdnsQueued=$queued " + transportSummary()) }
+    }
+
+    private fun transportSummary() =
+        "accepted=$controlAccepted localRejected=${rejectedLocalConnections.get()} ipv6Seen=${peerMac != null} tcp=${injectedTcpPackets.get()} " +
+            "stale=${stalePortTcpPackets.get()} answered=${mdnsAnsweredQueries.get()} " +
+            "unmatched=${mdnsUnmatchedQueries.get()} dropped=${droppedTxFrames.get()} " +
+            "usbInAgoMs=${ncm.bulkInSuccessAgoMs} usbOutAgoMs=${ncm.bulkOutSuccessAgoMs} ${ncm.writeSummary}"
+
     private fun runNcmTx() {
         try {
             while (running.get()) {
+                refreshIfDue()
                 val frame = txQueue.poll(TX_POLL_MILLIS, TimeUnit.MILLISECONDS) ?: continue
                 try {
                     ncm.send(frame, WRITE_TIMEOUT_MILLIS)
@@ -354,7 +394,7 @@ class LwipNcmBridge(
         }
     }
 
-    fun tcpSnapshot(): String = lwipNative.getSnapshot()
+    fun tcpSnapshot(): String = transportSummary() + " " + lwipNative.getSnapshot()
 
     fun sendRouterAdvertisement(targetMac: ByteArray? = null, targetIp: ByteArray? = null) {
         if (!running.get()) return

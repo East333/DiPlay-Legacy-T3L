@@ -268,7 +268,7 @@ class CarPlayVpnService : VpnService() {
                             "airplay listener ready family=IPv6 port=${extra.localPort} wildcard",
                         )
                     }
-                    Thread({ acceptLoop(generation, extra) }, "airplay-accept").apply {
+                    Thread({ acceptLoop(generation, extra, null) }, "airplay-accept").apply {
                         isDaemon = true
                         start()
                     }
@@ -385,6 +385,7 @@ class CarPlayVpnService : VpnService() {
                 generation,
                 AirPlayAttachment(loopback, config, identity, pairings, mfi, wrappedListener, media),
                 listenerReuseAddress = true,
+                requiredRelay = lwip,
             )
             val bound = boundPort() ?: config.port
             lwip.registerPort(bound, isTcp = true)
@@ -478,6 +479,9 @@ class CarPlayVpnService : VpnService() {
     }
 
     fun isAttached(): Boolean = active.get() && attachment != null
+
+    fun startWiredDiscovery() = lwipBridge?.startDiscovery()
+    fun wiredControlAccepted(): Boolean = lwipBridge?.controlAccepted == true
 
     fun sendUnsolicitedNeighborAdvertisement(force: Boolean = false) {
         bridge?.sendUnsolicitedNeighborAdvertisement(force)
@@ -582,6 +586,7 @@ class CarPlayVpnService : VpnService() {
         generation: Int,
         replacement: AirPlayAttachment,
         listenerReuseAddress: Boolean = false,
+        requiredRelay: LwipNcmBridge? = null,
     ) {
         val servers = if (replacement.additionalAddresses.isEmpty()) {
             listOf(AirPlayPortSelector.bind(replacement.address, replacement.config.port, reuseAddress = listenerReuseAddress) { busy, bound ->
@@ -609,7 +614,7 @@ class CarPlayVpnService : VpnService() {
                 "airplay listener ready family=${if (bound.inetAddress is Inet6Address) "IPv6" else "IPv4"} port=${bound.localPort}",
             ) }
             Thread(
-                { acceptLoop(generation, bound) },
+                { acceptLoop(generation, bound, requiredRelay) },
                 "airplay-accept",
             ).apply {
                 isDaemon = true
@@ -621,17 +626,25 @@ class CarPlayVpnService : VpnService() {
     private fun acceptLoop(
         generation: Int,
         server: ServerSocket,
+        requiredRelay: LwipNcmBridge?,
     ) {
         try {
             while (active.get()) {
                 val socket: Socket = server.accept()
                 val acceptedAtNanos = System.nanoTime()
+                // Use the bridge captured at bind time. Never wait on the native core
+                // lock while holding the service monitor. Recheck ownership below.
+                if (requiredRelay != null && !requiredRelay.ownsControlSocket(socket)) {
+                    runCatching { socket.close() }
+                    continue
+                }
                 Log.i(TAG, "airplay connection accepted from ${socket.remoteSocketAddress}")
                 socket.tcpNoDelay = true
                 socket.keepAlive = true
                 socket.setSoLinger(true, 0)
                 val session = synchronized(this) {
                     if (!active.get() || generation != attachGeneration ||
+                        (requiredRelay != null && requiredRelay !== lwipBridge) ||
                         (serverSocket !== server && additionalServers.none { it === server })) {
                         socket.close()
                         return
@@ -641,6 +654,7 @@ class CarPlayVpnService : VpnService() {
                         socket.close()
                         return
                     }
+                    lwipBridge?.recordControlAccept()
                     val internalPeer = isInternalAirPlayPeer(socket.inetAddress, socket.localAddress)
                     current.listenerIdentity?.let { owner ->
                         current.listener.onTcpAccepted(AirPlayTcpAccepted(

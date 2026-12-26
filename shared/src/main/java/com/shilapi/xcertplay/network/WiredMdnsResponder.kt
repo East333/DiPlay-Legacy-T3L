@@ -221,6 +221,20 @@ class WiredMdnsResponder(
         return out.toByteArray() to anyQu
     }
 
+    /** An unsolicited mDNS response only on the private USB segment. No query or phone data. */
+    internal fun announcement(hostMac: ByteArray): ByteArray {
+        val instance = encodeName(serviceInstance)
+        val dns = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0, 0, 0x84.toByte(), 0, 0, 0, 0, 4, 0, 0, 0, 0))
+            write(dnsRecord(encodeName(AIRPLAY_SERVICE), QTYPE_PTR, instance))
+            write(dnsRecord(instance, QTYPE_SRV, srvRdata()))
+            write(dnsRecord(instance, QTYPE_TXT, txtRdata()))
+            write(dnsRecord(encodeName(hostName), QTYPE_AAAA, hostAddressBytes))
+        }.toByteArray()
+        return EthernetIpv6Codec.build(hostMac, MDNS_MULTICAST_MAC,
+            buildUdpIpv6(dns, MDNS_MULTICAST_IPV6, MDNS_PORT))
+    }
+
     private fun srvRdata(): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(0) // priority

@@ -4272,7 +4272,10 @@ class DiPlayActivity : ComponentActivity() {
         }
         // OEM Android 8 head units can report hotspot state=false even while SoftAP is active.
         // Always let the runtime probe the real hotspot interface instead of blocking here.
-        if (wireless && DiPlayPreferences.phoneAddress(this) == null) {
+        // When a USB Bluetooth dongle is attached, skip the system Bluetooth MAC prompt so
+        // first-time iPhone pairing can proceed directly against the dongle's DiPlay-XXXX radio.
+        val usbDongleAttached = CarPlayBluetoothManager.get(this).usbDongle?.isSupported() == true
+        if (wireless && DiPlayPreferences.phoneAddress(this) == null && !usbDongleAttached) {
             pendingWireless = true; choosePhone(); return
         }
         val preferences = getSharedPreferences("diplay", MODE_PRIVATE)
@@ -4302,7 +4305,7 @@ class DiPlayActivity : ComponentActivity() {
 
     @android.annotation.SuppressLint("MissingPermission")
     private fun choosePhone() {
-        if (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+        if (realSdkInt() >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT); return
         }
         val hybrid = CarPlayBluetoothManager.get(this)
@@ -4312,7 +4315,7 @@ class DiPlayActivity : ComponentActivity() {
             promptManualBluetoothInput()
             return
         }
-        if (adapter != null && !adapter.isEnabled) {
+        if (!hasUsbDongle && adapter != null && !adapter.isEnabled) {
             runCatching { adapter.enable() }
         }
 
@@ -4344,7 +4347,7 @@ class DiPlayActivity : ComponentActivity() {
         }
 
         // 2. Query GATT connected devices via BluetoothManager if available
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
+        if (realSdkInt() >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
             val gattDevices = BluetoothCompat.getConnectedGattDevices(this)
             for (device in gattDevices) {
                 val addr = device.address?.uppercase(java.util.Locale.US) ?: continue

@@ -1,20 +1,28 @@
-# DiPlay Legacy Android
+# DiPlay Legacy T3L
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
-> This project is modified from [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay) with deep compatibility refactoring.
+> This repository is forked from [DiPlay-Legacy-Android](https://github.com/povs2012/DiPlay-Legacy-Android), which itself is modified from [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay) (based on [shilapi/xcertplay](https://github.com/shilapi/xcertplay) and [shihabal3amri/DiAuto](https://github.com/shihabal3amri/DiAuto)).
 >
-> **Scope difference with upstream**:
-> - Upstream DiPlay supports **Android 7.0+ (API 24)** in latest releases, primarily targeting modern 64-bit platforms.
-> - This project focuses on **Android 4.4 KitKat (API 19) through Android 6.0**, as well as legacy 32-bit automotive hardware architectures (`armeabi-v7a`, `x86`, Allwinner T3, MediaTek, AC8227L), low-level Linux usbfs driver hardening, and proprietary Bluetooth stacks (e.g., Hangsheng HSAE for Dongfeng Nissan).
+> **Focus of this fork (`DiPlay-Legacy-T3L`)**:
+> - Builds on `DiPlay-Legacy-Android` with targeted stability and compatibility improvements for **Android 4.2–4.4 (API 17–19)** and **Allwinner T3 / T3L (`sun8i` / `exdroid`)** legacy 32-bit head units.
+> - **Automatic conservative wired USB startup on Allwinner KitKat**: detects Allwinner head units on real API ≤ 19 (including ROMs that spoof a higher `SDK_INT`) and runs serialized, single-pass USB discovery/permission/mode-switch without port resets or live NCM interface reclaims underneath active bulk reads, paired with paced `StartSession` (`UsbStartWindow`) and unsolicited wired mDNS announcements (`WiredDiscoveryWindow`).
+> - **Hardened userspace lwIP NCM relay**: increases `lwip -> loopback` buffer to 64 KiB (`>= TCP_WND`) to prevent `refused_data` deadlocks on out-of-order pbuf chains, adds immediate non-blocking drain, `TCP_NODELAY`, `select` write readiness (`wfds`), and loopback relay ownership verification (`nativeOwnsTcpRelay`).
+> - **Android 4.x H.264 hardware decoder fixes**: improves KitKat OMX decoder fallback ordering (e.g. Allwinner CedarX), first-frame dequeue wait, in-band SPS/PPS prepending on bare IDR frames, stall rebuilds, and post-gap DPB held-over frame accounting.
+> - **API 17–19 & USB Bluetooth dongle fixes**: guards/replaces API 19+/21+/24+ calls (`realSdkInt()`, `Closeable`, `ArrayDeque`, `interfaceIndexOrZero`, `touchActionName`, `FileLock.release()`, `Collections.newSetFromMap`), keeps authenticated AirPlay control traffic alive, and lets attached USB Bluetooth dongles bypass dead system Bluetooth stacks.
 >
-> Upstream project: https://github.com/shihabal3amri/DiPlay
+> **Upstream & reference projects**:
+> - Direct upstream fork base: [DiPlay-Legacy-Android](https://github.com/povs2012/DiPlay-Legacy-Android)
+> - Android 4.2 (API 17) compatibility reference: [JoeFee2024/DiPlay-Legacy-Android4.2](https://github.com/JoeFee2024/DiPlay-Legacy-Android4.2)
+> - Upstream DiPlay: [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay)
+> - Original CarPlay receiver: [shilapi/xcertplay](https://github.com/shilapi/xcertplay) (GPL-3.0; protocol research credits [LIVI](https://github.com/f-io/LIVI) & [Showcase](https://github.com/amineross/showcase))
+> - Home & Settings UI / site design: [shihabal3amri/DiAuto](https://github.com/shihabal3amri/DiAuto) (AGPL-3.0)
 
 **CarPlay for compatible BYD and legacy Android head units.** Wired and wireless, with the familiar DiAuto interface. Independent app: `com.shihab.diplay`.
 
-> **BYD support scope:** These projects focus on BYD cars. They may work on other brands, but other brands are unsupported and there are no plans to add support or fix brand-specific incompatibilities.
+> **Support scope:** Upstream projects focus on BYD cars and legacy Android head units; this fork adds extra focus on Allwinner T3 / T3L wired USB and Android 4.4 compatibility. Broad compatibility across all head units and iOS versions is not guaranteed.
 
-[Download & website](https://programmerguohuajing.github.io/DiPlay-Legacy-Android/) · [Releases](https://github.com/programmerguohuajing/DiPlay-Legacy-Android/releases) · [Report a problem](https://github.com/programmerguohuajing/DiPlay-Legacy-Android/issues/new/choose)
+[Releases](https://github.com/East333/DiPlay-Legacy-T3L/releases) · [Report a problem](https://github.com/East333/DiPlay-Legacy-T3L/issues/new/choose) · [Upstream DiPlay-Legacy-Android](https://github.com/povs2012/DiPlay-Legacy-Android)
 
 ![DiPlay home](site/assets/home.png)
 
@@ -69,13 +77,13 @@ The app and release website are available in English, Arabic, Russian, Ukrainian
 
 ## Source and credits
 
-Based on [xcertplay](https://github.com/shilapi/xcertplay), GPL-3.0. The home/settings UI and website adapt [DiAuto](https://github.com/shihabal3amri/DiAuto), AGPL-3.0; that license is included in `docs/licenses`. Preserve those notices when distributing modifications. CarPlay and its icon belong to Apple Inc.; no Apple or BYD affiliation or endorsement is implied.
+Forked from [DiPlay-Legacy-Android](https://github.com/povs2012/DiPlay-Legacy-Android) and [shihabal3amri/DiPlay](https://github.com/shihabal3amri/DiPlay), with additional Android 4.2 (API 17) compatibility references from [JoeFee2024/DiPlay-Legacy-Android4.2](https://github.com/JoeFee2024/DiPlay-Legacy-Android4.2). Based on [xcertplay](https://github.com/shilapi/xcertplay), GPL-3.0 (protocol research credits [LIVI](https://github.com/f-io/LIVI) and [Showcase](https://github.com/amineross/showcase)). The home/settings UI and website adapt [DiAuto](https://github.com/shihabal3amri/DiAuto), AGPL-3.0; that license is included in `docs/licenses`. Native audio/networking and asset notices (SpeexDSP, libopus, lwIP, Realtek firmware, BYDMate) are documented in [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md). Preserve those notices when distributing modifications. CarPlay and its icon belong to Apple Inc.; no Apple or BYD affiliation or endorsement is implied.
 
 This repository starts with a clean public source snapshot. Local research, tester reports and release-signing secrets are excluded. The source corresponding to the APK is provided with every release, with one explicit exception: the two experimental runtime identity files bundled in the APK are provisioned locally at release time and are not part of the source archive, so a source-only build does not reproduce the release APK's authentication function. Those assets are described in the build instructions and notices.
 
 ## Community & Feedback
 
-- **Issues & Discussions**: Feel free to discuss questions and issues in [GitHub Issues](https://github.com/programmerguohuajing/DiPlay-Legacy-Android/issues). We will reply whenever time permits.
+- **Issues & Discussions**: Feel free to discuss questions and issues in [GitHub Issues](https://github.com/East333/DiPlay-Legacy-T3L/issues).
 - **Check Real Android OS Version**: If installation fails (e.g. "There was a problem parsing the package"), your aftermarket head unit may have a spoofed system version (such as fake Android 10/11/12 on top of real Android 4.4/5.1). You can use this head unit inspection tool provided by [@493330227-wq](https://github.com/493330227-wq) to check your genuine Android version and API level:  
   👉 **[headunit-version-inspector](https://github.com/493330227-wq/headunit-version-inspector)**
 - **Attach Diagnostic Logs**: When reporting a specific problem, attaching detailed diagnostic logs (via **Settings → Diagnostics → Save diagnostic report**, automatically exported to USB/SD cards since v0.2.27) and environment details (head-unit model, Android version, iPhone/iOS version) is strongly recommended.

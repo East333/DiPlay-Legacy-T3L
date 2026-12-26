@@ -30,6 +30,11 @@ internal object AirPlayMediaActivity {
         lastNanos = clock()
     }
 
+    /** Authenticated AirPlay control traffic (e.g. /feedback, /command) also proves the peer is alive. */
+    fun onControlActivity() {
+        lastNanos = clock()
+    }
+
     /** True while a payload arrived within [windowMillis]; false until any payload ever arrived. */
     fun recentFor(windowMillis: Long): Boolean {
         val last = lastNanos

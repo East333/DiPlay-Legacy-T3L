@@ -10,6 +10,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <android/log.h>
 
@@ -29,7 +30,16 @@
 
 #define MAX_RELAY_CONNS 32
 #define MAX_UDP_RELAYS 32
-#define BUFFER_SIZE 16384
+#define LOOPBACK_TO_LWIP_BUF_SIZE 16384
+/* Must stay >= TCP_WND (32 KB) so a coalesced lwIP ooseq pbuf chain can never
+ * exceed capacity and deadlock pcb->refused_data permanently. */
+#define LWIP_TO_LOOPBACK_BUF_SIZE 65536
+/* Keep each tcp_recved() call strictly <= UINT16_MAX (u16_t). */
+#define MAX_TCP_RECVED_CHUNK 32768
+
+#if LWIP_TO_LOOPBACK_BUF_SIZE < TCP_WND
+#error "LWIP_TO_LOOPBACK_BUF_SIZE must be >= TCP_WND"
+#endif
 
 // NO_SYS lwIP owns process-global heaps, PCB lists and cyclic timers.
 // Reinitializing those globals for another USB session corrupts next_timeout.
@@ -37,13 +47,18 @@ static pthread_once_t lwip_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t lwip_core_lock = PTHREAD_MUTEX_INITIALIZER;
 static void initialize_lwip_once(void) { lwip_init(); }
 
+struct LwipContext;
+
 typedef struct {
     int active;
+    int closing;
+    int peer_fin;
+    struct LwipContext *ctx;
     struct tcp_pcb *lwip_pcb;
     int loopback_fd;
-    uint8_t loopback_to_lwip_buf[BUFFER_SIZE];
+    uint8_t loopback_to_lwip_buf[LOOPBACK_TO_LWIP_BUF_SIZE];
     int loopback_to_lwip_len;
-    uint8_t lwip_to_loopback_buf[BUFFER_SIZE];
+    uint8_t *lwip_to_loopback_buf;
     int lwip_to_loopback_len;
 } TcpRelayConn;
 
@@ -65,7 +80,7 @@ typedef struct {
 
 #define MAX_PORT_MAPPINGS 32
 
-typedef struct {
+typedef struct LwipContext {
     JavaVM *jvm;
     jobject bridge_obj_global;
     jmethodID on_tx_frame_mid;
@@ -98,6 +113,8 @@ typedef struct {
     uint32_t stats_tx_bytes;
     uint32_t stats_tcp_conns_accepted;
     uint32_t stats_tcp_conns_closed;
+    uint32_t stats_tcp_recv_refused;
+    uint32_t stats_tcp_recv_max_pbuf;
 } LwipContext;
 
 static err_t ncm_netif_output_ip6(struct netif *netif, struct pbuf *p, const ip6_addr_t *ip6addr) {
@@ -166,6 +183,9 @@ static err_t ncm_netif_init(struct netif *netif) {
 static void close_tcp_relay_conn(LwipContext *ctx, TcpRelayConn *conn) {
     if (!conn->active) return;
     conn->active = 0;
+    conn->closing = 0;
+    conn->peer_fin = 0;
+    conn->ctx = NULL;
     ctx->stats_tcp_conns_closed++;
     if (conn->loopback_fd >= 0) {
         close(conn->loopback_fd);
@@ -181,6 +201,10 @@ static void close_tcp_relay_conn(LwipContext *ctx, TcpRelayConn *conn) {
         // an obsolete USB session or consuming the global PCB pool on retry.
         tcp_abort(conn->lwip_pcb);
         conn->lwip_pcb = NULL;
+    }
+    if (conn->lwip_to_loopback_buf != NULL) {
+        free(conn->lwip_to_loopback_buf);
+        conn->lwip_to_loopback_buf = NULL;
     }
     conn->loopback_to_lwip_len = 0;
     conn->lwip_to_loopback_len = 0;
@@ -260,8 +284,54 @@ static void tcp_relay_err(void *arg, err_t err) {
             close(conn->loopback_fd);
             conn->loopback_fd = -1;
         }
+        if (conn->lwip_to_loopback_buf != NULL) {
+            free(conn->lwip_to_loopback_buf);
+            conn->lwip_to_loopback_buf = NULL;
+        }
+        conn->loopback_to_lwip_len = 0;
+        conn->lwip_to_loopback_len = 0;
+        conn->closing = 0;
+        conn->peer_fin = 0;
+        conn->ctx = NULL;
         conn->active = 0;
     }
+}
+
+/* Non-blocking drain from lwIP rx buffer into loopback_fd.
+ * Returns 0 on progress/EAGAIN, -1 if loopback_fd hit a fatal error. */
+static int flush_lwip_to_loopback(TcpRelayConn *conn) {
+    if (conn == NULL || !conn->active || conn->loopback_fd < 0 ||
+        conn->lwip_pcb == NULL || conn->lwip_to_loopback_buf == NULL) {
+        return 0;
+    }
+    while (conn->lwip_to_loopback_len > 0) {
+        size_t chunk = (size_t)conn->lwip_to_loopback_len;
+        if (chunk > MAX_TCP_RECVED_CHUNK) {
+            chunk = MAX_TCP_RECVED_CHUNK;
+        }
+        ssize_t sent = send(conn->loopback_fd, conn->lwip_to_loopback_buf,
+                            chunk, MSG_NOSIGNAL);
+        if (sent > 0) {
+            conn->lwip_to_loopback_len -= (int)sent;
+            if (conn->lwip_to_loopback_len > 0) {
+                memmove(conn->lwip_to_loopback_buf,
+                        conn->lwip_to_loopback_buf + sent,
+                        (size_t)conn->lwip_to_loopback_len);
+            }
+            tcp_recved(conn->lwip_pcb, (u16_t)sent);
+        } else if (sent < 0 && errno == EINTR) {
+            continue;
+        } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        } else {
+            return -1;
+        }
+    }
+    if (conn->peer_fin && conn->lwip_to_loopback_len == 0 && conn->loopback_fd >= 0) {
+        shutdown(conn->loopback_fd, SHUT_WR);
+        conn->peer_fin = 0;
+    }
+    return 0;
 }
 
 static void flush_loopback_to_lwip(TcpRelayConn *conn) {
@@ -298,28 +368,51 @@ static err_t tcp_relay_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) {
 }
 
 static err_t tcp_relay_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
-    (void)tpcb;
     (void)err;
     TcpRelayConn *conn = (TcpRelayConn *)arg;
-    if (conn == NULL || !conn->active) {
-        if (p != NULL) pbuf_free(p);
-        return ERR_OK;
-    }
-
-    if (p == NULL) {
-        // Peer closed connection
-        if (conn->loopback_fd >= 0) {
-            shutdown(conn->loopback_fd, SHUT_WR);
+    if (conn == NULL || !conn->active || conn->closing || conn->lwip_to_loopback_buf == NULL) {
+        if (p != NULL) {
+            if (tpcb != NULL) tcp_recved(tpcb, p->tot_len);
+            pbuf_free(p);
         }
         return ERR_OK;
     }
 
+    if (p == NULL) {
+        // Peer closed connection; flush any buffered bytes before half-closing loopback_fd.
+        conn->peer_fin = 1;
+        if (flush_lwip_to_loopback(conn) < 0) {
+            conn->closing = 1;
+        }
+        return ERR_OK;
+    }
+
+    if (conn->ctx != NULL && p->tot_len > conn->ctx->stats_tcp_recv_max_pbuf) {
+        conn->ctx->stats_tcp_recv_max_pbuf = p->tot_len;
+    }
+
+    // Drain into the non-blocking loopback socket immediately so a multi-segment
+    // USB NCM NTB burst does not sit in lwip_to_loopback_buf until the worker wakes.
+    if (flush_lwip_to_loopback(conn) < 0) {
+        conn->closing = 1;
+        tcp_recved(tpcb, p->tot_len);
+        pbuf_free(p);
+        return ERR_OK;
+    }
+
     // Never wait for a slow local reader while holding the global NO_SYS core
-    // lock. Keep bounded data and let the worker forward it nonblockingly.
-    if (p->tot_len > BUFFER_SIZE - conn->lwip_to_loopback_len) return ERR_MEM;
+    // lock. Keep bounded data (capacity >= TCP_WND) and let the worker forward it nonblockingly.
+    if (p->tot_len > LWIP_TO_LOOPBACK_BUF_SIZE - conn->lwip_to_loopback_len) {
+        if (conn->ctx != NULL) conn->ctx->stats_tcp_recv_refused++;
+        return ERR_MEM;
+    }
     pbuf_copy_partial(p, conn->lwip_to_loopback_buf + conn->lwip_to_loopback_len, p->tot_len, 0);
     conn->lwip_to_loopback_len += p->tot_len;
     pbuf_free(p);
+
+    if (flush_lwip_to_loopback(conn) < 0) {
+        conn->closing = 1;
+    }
     return ERR_OK;
 }
 
@@ -365,11 +458,27 @@ static err_t tcp_relay_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {
 
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    int sockbuf = 256 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof(sockbuf));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof(sockbuf));
+
+    uint8_t *rx_buf = (uint8_t *)malloc(LWIP_TO_LOOPBACK_BUF_SIZE);
+    if (rx_buf == NULL) {
+        LOGE("Failed to allocate TCP relay rx buffer (%d bytes)", LWIP_TO_LOOPBACK_BUF_SIZE);
+        close(fd);
+        return ERR_MEM;
+    }
 
     conn->active = 1;
+    conn->closing = 0;
+    conn->peer_fin = 0;
+    conn->ctx = ctx;
     conn->lwip_pcb = newpcb;
     conn->loopback_fd = fd;
     conn->loopback_to_lwip_len = 0;
+    conn->lwip_to_loopback_buf = rx_buf;
     conn->lwip_to_loopback_len = 0;
     ctx->stats_tcp_conns_accepted++;
 
@@ -384,29 +493,19 @@ static err_t tcp_relay_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {
 static void check_and_forward_loopback(LwipContext *ctx) {
     for (int i = 0; i < MAX_RELAY_CONNS; i++) {
         TcpRelayConn *conn = &ctx->tcp_conns[i];
-        if (!conn->active || conn->loopback_fd < 0 || conn->lwip_pcb == NULL) continue;
-
-        while (conn->lwip_to_loopback_len > 0) {
-            ssize_t sent = send(conn->loopback_fd, conn->lwip_to_loopback_buf,
-                                (size_t)conn->lwip_to_loopback_len, MSG_NOSIGNAL);
-            if (sent > 0) {
-                conn->lwip_to_loopback_len -= (int)sent;
-                memmove(conn->lwip_to_loopback_buf, conn->lwip_to_loopback_buf + sent,
-                        (size_t)conn->lwip_to_loopback_len);
-                tcp_recved(conn->lwip_pcb, (u16_t)sent);
-            } else if (sent < 0 && errno == EINTR) {
-                continue;
-            } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                break;
-            } else {
-                close_tcp_relay_conn(ctx, conn);
-                break;
-            }
-        }
         if (!conn->active) continue;
+        if (conn->closing || conn->loopback_fd < 0 || conn->lwip_pcb == NULL) {
+            close_tcp_relay_conn(ctx, conn);
+            continue;
+        }
+
+        if (flush_lwip_to_loopback(conn) < 0) {
+            close_tcp_relay_conn(ctx, conn);
+            continue;
+        }
         flush_loopback_to_lwip(conn);
 
-        int space = BUFFER_SIZE - conn->loopback_to_lwip_len;
+        int space = LOOPBACK_TO_LWIP_BUF_SIZE - conn->loopback_to_lwip_len;
         if (space > 0) {
             ssize_t n = read(conn->loopback_fd, conn->loopback_to_lwip_buf + conn->loopback_to_lwip_len, (size_t)space);
             if (n > 0) {
@@ -578,14 +677,24 @@ static void *lwip_worker_thread(void *arg) {
         check_and_forward_udp_loopback(ctx);
 
         fd_set rfds;
+        fd_set wfds;
         FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
+        int has_wfds = 0;
         int max_fd = ctx->wake_pipe[0];
         FD_SET(ctx->wake_pipe[0], &rfds);
 
         for (int i = 0; i < MAX_RELAY_CONNS; i++) {
             if (ctx->tcp_conns[i].active && ctx->tcp_conns[i].loopback_fd >= 0) {
-                if (ctx->tcp_conns[i].loopback_to_lwip_len < BUFFER_SIZE) {
+                if (ctx->tcp_conns[i].loopback_to_lwip_len < LOOPBACK_TO_LWIP_BUF_SIZE) {
                     FD_SET(ctx->tcp_conns[i].loopback_fd, &rfds);
+                    if (ctx->tcp_conns[i].loopback_fd > max_fd) {
+                        max_fd = ctx->tcp_conns[i].loopback_fd;
+                    }
+                }
+                if (ctx->tcp_conns[i].lwip_to_loopback_len > 0) {
+                    FD_SET(ctx->tcp_conns[i].loopback_fd, &wfds);
+                    has_wfds = 1;
                     if (ctx->tcp_conns[i].loopback_fd > max_fd) {
                         max_fd = ctx->tcp_conns[i].loopback_fd;
                     }
@@ -605,7 +714,7 @@ static void *lwip_worker_thread(void *arg) {
         pthread_mutex_unlock(&lwip_core_lock);
 
         struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 };
-        int sel = select(max_fd + 1, &rfds, NULL, NULL, &tv);
+        int sel = select(max_fd + 1, &rfds, has_wfds ? &wfds : NULL, NULL, &tv);
 
         if (sel > 0 && FD_ISSET(ctx->wake_pipe[0], &rfds)) {
             char ch;
@@ -817,6 +926,38 @@ Java_com_shilapi_xcertplay_network_LwipNcmNative_nativeDestroy(
     free(ctx);
 }
 
+/* The Java listener is on 127.0.0.1. An unrelated local connection to
+ * that port is not proof that the phone completed a TCP handshake. Match
+ * the reverse socket tuple on this attachment only. The native accept
+ * callback holds the same core lock across connect() and slot publication. */
+JNIEXPORT jboolean JNICALL
+Java_com_shilapi_xcertplay_network_LwipNcmNative_nativeOwnsTcpRelay(
+        JNIEnv *env, jobject thiz, jlong handle, jint client_port, jint server_port) {
+    (void)env;
+    (void)thiz;
+    LwipContext *ctx = (LwipContext *)(intptr_t)handle;
+    if (!ctx || !ctx->running || client_port <= 0 || client_port > 65535 ||
+        server_port <= 0 || server_port > 65535) return JNI_FALSE;
+    jboolean match = JNI_FALSE;
+    pthread_mutex_lock(&lwip_core_lock);
+    for (int i = 0; i < MAX_RELAY_CONNS; i++) {
+        TcpRelayConn *conn = &ctx->tcp_conns[i];
+        if (!conn->active || conn->loopback_fd < 0 || !conn->lwip_pcb ||
+            conn->lwip_pcb->local_port != server_port) continue;
+        struct sockaddr_in local = {0};
+        socklen_t len = sizeof(local);
+        if (getsockname(conn->loopback_fd, (struct sockaddr *)&local, &len) == 0 &&
+            len == sizeof(local) && local.sin_family == AF_INET &&
+            local.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+            ntohs(local.sin_port) == client_port) {
+            match = JNI_TRUE;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&lwip_core_lock);
+    return match;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_shilapi_xcertplay_network_LwipNcmNative_nativeGetSnapshot(
         JNIEnv *env, jobject thiz, jlong handle) {
@@ -836,10 +977,11 @@ Java_com_shilapi_xcertplay_network_LwipNcmNative_nativeGetSnapshot(
 
     char buf[512];
     snprintf(buf, sizeof(buf),
-             "listeners=%d tcp_act=%d (accepted=%u closed=%u) udp_relays=%d "
+             "listeners=%d tcp_act=%d (accepted=%u closed=%u refused=%u max_pbuf=%u) udp_relays=%d "
              "rx_frames=%u (tcp=%u syn=%u udp=%u icmp6=%u drop=%u) tx_frames=%u tx_bytes=%u",
              ctx->num_listen_pcbs,
              active_tcp, ctx->stats_tcp_conns_accepted, ctx->stats_tcp_conns_closed,
+             ctx->stats_tcp_recv_refused, ctx->stats_tcp_recv_max_pbuf,
              active_udp,
              ctx->stats_rx_frames, ctx->stats_rx_tcp, ctx->stats_rx_tcp_syn,
              ctx->stats_rx_udp, ctx->stats_rx_icmp6, ctx->stats_rx_drops,

@@ -65,6 +65,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.shilapi.xcertplay.airplay.CarPlayMediaButton
+import com.shilapi.xcertplay.compat.isAllwinnerKitKatHeadUnit
 import com.shilapi.xcertplay.compat.realSdkInt
 import com.shilapi.xcertplay.airplay.AirPlayConfig
 import com.shilapi.xcertplay.airplay.AirPlayDisplaySettings
@@ -741,7 +742,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private val activeScreenStreamTypes = mutableSetOf<Int>()
     private var handshakeResetInProgress = false
     private var startAfterHandshakeReset = false
-    private var restartGeneration = 0
+    @Volatile private var restartGeneration = 0
     private var reconnectScheduled = false
     private var sessionLog: SessionLogFile? = null
     private var gestureFingerCount = 3
@@ -5680,6 +5681,16 @@ class CarPlayHostActivity : ComponentActivity() {
             setConnectionStage(reason)
             return
         }
+        // On Allwinner Android 4.x head units (e.g. T3/T3L), repeated automatic USB
+        // controller rebuilds can wedge the kernel USB hub and freeze the whole unit.
+        // Stop automatic retry on wired failure and wait for manual Retry or replug.
+        if (!wirelessEnabled && isAllwinnerKitKatHeadUnit()) {
+            appendLog("conservative wired startup stopped automatic retry on Allwinner KitKat generation=$restartGeneration reason=$reason")
+            startupRetryStopped = true
+            startupRetryButton?.visibility = View.VISIBLE
+            setConnectionStage(withRetryDetail(friendlyStage(reason), reason))
+            return
+        }
         // Issues #275/#243: on pre-Lollipop units (T3 / Android 4.4 class) a wired
         // "No AirPlay TCP" failure is deterministic while the phone stays plugged in,
         // and every rebuild risks another USB re-enumeration cycle, which can wedge
@@ -5688,7 +5699,8 @@ class CarPlayHostActivity : ComponentActivity() {
         // counter resets when a session activates, when the user taps Retry, or when
         // the controller reports it is waiting for a (re)plugged iPhone.
         if (!wirelessEnabled && realSdkInt() < Build.VERSION_CODES.LOLLIPOP &&
-            reason.contains("No AirPlay TCP after CarPlay StartSession")
+            (reason.contains("No AirPlay TCP after CarPlay StartSession") ||
+                reason.contains("AirPlay TCP accepted but session setup timed out"))
         ) {
             wiredNoTcpFailures += 1
             if (wiredNoTcpFailures >= WIRED_NO_TCP_FAILURE_LIMIT) {
@@ -6279,7 +6291,7 @@ class CarPlayHostActivity : ComponentActivity() {
             MotionEvent.ACTION_POINTER_UP,
             MotionEvent.ACTION_CANCEL -> Log.i(
                 TAG,
-                "touch action=${MotionEvent.actionToString(event.actionMasked)} " +
+                "touch action=${touchActionName(event.actionMasked)} " +
                     "pointers=${event.pointerCount} queued=$queued",
             )
         }
@@ -6774,4 +6786,16 @@ internal object CarPlayBackgroundSession {
         height = 0
         display = null
     }
+}
+
+/** MotionEvent.actionToString() is API 19; keep touch logging safe on Android 4.2/4.3. */
+internal fun touchActionName(action: Int): String = when (action) {
+    MotionEvent.ACTION_DOWN -> "ACTION_DOWN"
+    MotionEvent.ACTION_UP -> "ACTION_UP"
+    MotionEvent.ACTION_MOVE -> "ACTION_MOVE"
+    MotionEvent.ACTION_CANCEL -> "ACTION_CANCEL"
+    MotionEvent.ACTION_OUTSIDE -> "ACTION_OUTSIDE"
+    MotionEvent.ACTION_POINTER_DOWN -> "ACTION_POINTER_DOWN"
+    MotionEvent.ACTION_POINTER_UP -> "ACTION_POINTER_UP"
+    else -> action.toString()
 }

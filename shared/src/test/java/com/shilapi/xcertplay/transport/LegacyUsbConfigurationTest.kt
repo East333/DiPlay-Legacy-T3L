@@ -10,6 +10,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowBuild
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26, 27, 28], manifest = Config.NONE, shadows = [LegacyUsbConfigurationTest.Connection::class])
@@ -20,6 +21,47 @@ class LegacyUsbConfigurationTest {
     private val configuration = CarPlayUsbConfiguration(
         6, emptyList(), Shadow.newInstanceOf(UsbConfiguration::class.java),
     )
+
+    @Test fun conservativeKitKatReusesActiveConfigurationWithoutSelecting() {
+        ShadowBuild.setVersionRelease("4.4.2")
+        state.active = 6
+        val result = LegacyUsbHostCompat.selectConfiguration(seam, configuration, conservativeUsb = true) { _, _ ->
+            error("Unexpected USB reconfiguration")
+        }
+        assertTrue(result.selected)
+        assertEquals(0, state.frameworkCalls)
+        assertEquals(0, state.rawSetCalls)
+    }
+
+    @Test fun conservativeKitKatSelectsOnceWhenMovingFromTwoToSix() {
+        ShadowBuild.setVersionRelease("4.4.2")
+        state.active = 2
+        var calls = 0
+        val result = LegacyUsbHostCompat.selectConfiguration(seam, configuration, conservativeUsb = true) { _, target ->
+            calls++
+            state.active = target
+            0
+        }
+        assertTrue(result.selected)
+        assertEquals(6, result.activeConfiguration)
+        assertEquals(1, calls)
+        assertEquals(0, state.frameworkCalls)
+    }
+
+    @Test fun conservativeKitKatDoesNotRetryBusyOrResetAfterProtocolFailure() {
+        ShadowBuild.setVersionRelease("4.4.2")
+        for (errno in listOf(16, 71)) {
+            val lines = mutableListOf<String>()
+            var calls = 0
+            val result = LegacyUsbHostCompat.selectConfiguration(
+                seam, configuration, onDiagnostic = { lines.add(it) }, conservativeUsb = true,
+            ) { _, _ -> calls++; errno }
+            assertFalse(result.selected)
+            assertEquals(errno, result.errno)
+            assertEquals(1, calls)
+            assertFalse(lines.any { "reset" in it })
+        }
+    }
 
     @Test fun failedFrameworkSelectionUsesUsbfsBeforeProceeding() {
         val result = LegacyUsbHostCompat.selectConfiguration(seam, configuration) { fd, target ->

@@ -1,8 +1,29 @@
 package com.shilapi.xcertplay.network
 
+import android.os.Build
+import com.shilapi.xcertplay.compat.realSdkInt
+import java.io.File
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.NetworkInterface
+
+/** NetworkInterface.getIndex() is API 19; fall back to /sys/class/net/<if>/ifindex on API 1..18. */
+internal fun interfaceIndexOrZero(networkInterface: NetworkInterface): Int {
+    val sdk = realSdkInt()
+    return if (sdk == 0 || sdk >= Build.VERSION_CODES.KITKAT) {
+        runCatching { networkInterface.index }.getOrElse { sysfsInterfaceIndex(networkInterface.name) }
+    } else {
+        sysfsInterfaceIndex(networkInterface.name)
+    }
+}
+
+private fun sysfsInterfaceIndex(interfaceName: String?): Int {
+    if (interfaceName.isNullOrBlank()) return 0
+    return runCatching {
+        File("/sys/class/net/$interfaceName/ifindex").readText().trim().toInt()
+    }.getOrDefault(0)
+}
 
 internal fun wirelessHostAddress(addresses: List<InetAddress>, interfaceIndex: Int, preferIpv4: Boolean = true): InetAddress? {
     val ipv4 = if (preferIpv4) addresses.filterIsInstance<Inet4Address>().firstOrNull {

@@ -27,7 +27,7 @@ internal class BufferedAudioStream(
     private val sink: MediaSink,
     private val log: (String) -> Unit = {},
     private val nanoTime: () -> Long = System::nanoTime,
-    private val expectedPeer: InetAddress = InetAddress.getLoopbackAddress(),
+    private val expectedPeer: InetAddress = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)),
 ) : Closeable {
     internal class Frame(val sequence: Int, val timestamp: Long, val rtp: ByteArray)
 

@@ -19,8 +19,11 @@ class LwipNcmNativeTest {
 
         // Subsequent calls with nativeHandle == 0 must be safe no-ops
         bridge.registerPort(7000, isTcp = true)
+        assertFalse(bridge.ownsTcpRelay(49152, 7000))
+        assertFalse(bridge.ownsTcpRelay(0, 7000))
         bridge.inputFrame(byteArrayOf(0x01, 0x02, 0x03))
         bridge.destroy()
+        assertFalse(bridge.ownsTcpRelay(49152, 7000))
 
         // Callback can be triggered directly from JNI worker thread
         val testPayload = byteArrayOf(0xaa.toByte(), 0xbb.toByte(), 0xcc.toByte())

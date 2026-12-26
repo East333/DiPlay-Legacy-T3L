@@ -73,6 +73,11 @@ class NcmUsbBridge internal constructor(
     val bulkOutSuccessAgoMs: Long get() = if (lastBulkOutSuccessNs == 0L) -1L else (System.nanoTime() - lastBulkOutSuccessNs) / 1_000_000
     val writeSummary: String get() = "enqueued=$ncmWriteEnqueuedFrames submitted=$ncmWriteSubmittedChunks completed=$ncmWriteCompletedChunks bytes=$ncmWriteSuccessBytes"
     /** Issue #279: the data-interface reset is attempted once per failure run. */
+    // Set before starting the RX/TX workers. On T3L never release or reselect the
+    // live data interface underneath a concurrent bulk read.
+    internal var fieldStartup = false
+    @Volatile var hasWrittenFrame = false
+        private set
     private var interfaceResetAttempted = false
     private var interfaceReclaimAttempted = false
     private val frames = ArrayDeque<ByteArray>()
@@ -116,13 +121,14 @@ class NcmUsbBridge internal constructor(
             this.sequence.also { this.sequence = (this.sequence + 1) and 0xffff }
         }
         val block = Ntb16Codec.build(frame, sequence)
+        val effectiveTimeout = if (fieldStartup && !hasWrittenFrame) maxOf(1200, timeoutMillis) else timeoutMillis
         ensureWriteWatchdog()
         ensureStallWatchdog()
         writeInFlightSinceNs = System.nanoTime()
         var failedAfterNanos = 0L
         var errno = 0
         val transferred = try {
-            writeUsbChunks(block.size, realSdkInt(), timeoutMillis) { offset, count, timeout ->
+            writeUsbChunks(block.size, realSdkInt(), effectiveTimeout) { offset, count, timeout ->
                 val started = System.nanoTime()
                 ncmWriteSubmittedChunks++
                 val written = sharedConnection.bulkTransfer(outEndpoint, block, offset, count, timeout)
@@ -169,12 +175,14 @@ class NcmUsbBridge internal constructor(
             // are dropped, and the user watches a frozen screen with no error. Android reports a NAK,
             // a timeout and a latched endpoint halt with the same failed result, and a halt stays
             // latched, so try to release one before counting this as a fault.
-            clearOutEndpointHalt()
+            // T3L returned halt=0 with full-duration timeouts. Clearing a non-halted
+            // endpoint repeatedly can desynchronise the host's data toggle.
+            if (!fieldStartup) clearOutEndpointHalt()
             consecutiveWriteFailures += 1
             val failureLine = "ncm bulk-out failed $consecutiveWriteFailures/$MAX_CONSECUTIVE_WRITE_FAILURES " +
                 "while the data path was live: endpoint=0x${outEndpoint.address.toString(16)} " +
                 "requested=${block.size} transferred=$transferred errno=${errnoLabel(errno)} " +
-                "elapsedMs=${failedAfterNanos / NANOS_PER_MILLISECOND} timeoutMs=$timeoutMillis " +
+                "elapsedMs=${failedAfterNanos / NANOS_PER_MILLISECOND} timeoutMs=$effectiveTimeout " +
                 "ncmCounts=enqueued=$ncmWriteEnqueuedFrames submitted=$ncmWriteSubmittedChunks " +
                 "completed=$ncmWriteCompletedChunks successBytes=$ncmWriteSuccessBytes"
             Log.i(IphoneCarPlayConfiguration.TAG, failureLine)
@@ -183,19 +191,21 @@ class NcmUsbBridge internal constructor(
             // they exist to capture (issue #137).
             onDiagnostic(failureLine)
             if (consecutiveWriteFailures == 1) {
+                val endpointStatus = probeOutEndpointStatus()
+                if (fieldStartup && endpointStatus.startsWith("halt=1 ")) clearOutEndpointHalt()
                 // Issue #279: the framework transfer result carries no errno, so probe
                 // the endpoint status word instead — halt=1 means the device latched a
                 // stall; halt=0 with failing transfers points at the host side.
-                val statusLine = "ncm bulk-out endpoint status: ${probeOutEndpointStatus()}; " +
+                val statusLine = "ncm bulk-out endpoint status: $endpointStatus; " +
                     "${describeLinkState()}; ntb=[${probeNtbParameters()}]"
                 Log.i(IphoneCarPlayConfiguration.TAG, statusLine)
                 onDiagnostic(statusLine)
             }
-            if (consecutiveWriteFailures == INTERFACE_RESET_AT_FAILURE && !interfaceResetAttempted) {
+            if (!fieldStartup && consecutiveWriteFailures == INTERFACE_RESET_AT_FAILURE && !interfaceResetAttempted) {
                 interfaceResetAttempted = true
                 resetDataInterface()
             }
-            if (consecutiveWriteFailures == INTERFACE_RECLAIM_AT_FAILURE && !interfaceReclaimAttempted) {
+            if (!fieldStartup && consecutiveWriteFailures == INTERFACE_RECLAIM_AT_FAILURE && !interfaceReclaimAttempted) {
                 interfaceReclaimAttempted = true
                 reclaimDataInterface()
             }
@@ -211,6 +221,10 @@ class NcmUsbBridge internal constructor(
             // The phone holds a truncated NTB16 block, so this frame stream cannot be resumed in
             // place; record the failure so the read side stops alongside this writer.
             throw failSession("NCM write transferred $transferred of ${block.size} bytes")
+        }
+        if (!hasWrittenFrame) {
+            hasWrittenFrame = true
+            if (fieldStartup) onDiagnostic("T3L first complete USB OUT frame $writeSummary")
         }
         consecutiveWriteFailures = 0
         interfaceResetAttempted = false
@@ -267,11 +281,11 @@ class NcmUsbBridge internal constructor(
                         "completed=$ncmWriteCompletedChunks successBytes=$ncmWriteSuccessBytes"
                     Log.i(IphoneCarPlayConfiguration.TAG, stallLine)
                     onDiagnostic(stallLine)
-                    if (consecutiveWriteFailures == INTERFACE_RESET_AT_FAILURE && !interfaceResetAttempted) {
+                    if (!fieldStartup && consecutiveWriteFailures == INTERFACE_RESET_AT_FAILURE && !interfaceResetAttempted) {
                         interfaceResetAttempted = true
                         resetDataInterface()
                     }
-                    if (consecutiveWriteFailures == INTERFACE_RECLAIM_AT_FAILURE && !interfaceReclaimAttempted) {
+                    if (!fieldStartup && consecutiveWriteFailures == INTERFACE_RECLAIM_AT_FAILURE && !interfaceReclaimAttempted) {
                         interfaceReclaimAttempted = true
                         reclaimDataInterface()
                     }
